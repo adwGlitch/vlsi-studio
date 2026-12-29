@@ -1,0 +1,9 @@
+# Default self-hosted agent profile (non-sensitive configuration)
+worker_name: "lab-agent-01"
+execution_mode: "docker"
+poll_interval_seconds: 5
+heartbeat_interval_seconds: 15
+inbound_ports_required: false
+private_pdks_local_only: true
+allowed_job_types:
+  - "REFERENCE"
