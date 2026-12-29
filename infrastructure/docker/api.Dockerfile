@@ -14,7 +14,8 @@ WORKDIR /app
 
 COPY apps/api/pyproject.toml /app/apps/api/pyproject.toml
 COPY apps/api/requirements.lock /app/apps/api/requirements.lock
-RUN pip install --no-cache-dir -r /app/apps/api/requirements.lock
+RUN pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel>=0.46.2" "jaraco.context>=6.1.0" && \
+    pip install --no-cache-dir -r /app/apps/api/requirements.lock
 
 COPY --chown=vlsi:vlsi apps/api /app/apps/api
 COPY --chown=vlsi:vlsi workers/common /app/workers/common

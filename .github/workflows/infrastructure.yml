@@ -20,26 +20,15 @@ jobs:
           docker build -f workers/self-hosted-agent/Dockerfile -t vlsi-studio/self-hosted-agent:ci .
       - name: Start full Docker Compose stack (PG 16, Redis 7, MinIO, API, Celery worker, Web)
         run: |
-          docker compose up -d --build
-          for svc in postgres redis api web; do
-            echo "Waiting for healthy service: $svc"
-            for i in $(seq 1 60); do
-              cid="$(docker compose ps -q "$svc")"
-              status="$(docker inspect --format='{{.State.Health.Status}}' "$cid" 2>/dev/null || echo missing)"
-              if [ "$status" = "healthy" ]; then
-                echo "$svc is healthy"
-                break
-              fi
-              if [ "$i" -eq 60 ]; then
-                snippet="$(docker compose logs --tail=20 "$svc" 2>&1 | tr '\n' ' ' | cut -c1-500)"
-                echo "::error title=${svc} status=${status}::${snippet}"
-                docker compose ps
-                docker compose logs "$svc"
-                exit 1
-              fi
-              sleep 2
+          if ! docker compose up -d --build --wait --wait-timeout 180; then
+            echo "::error title=compose up failed::$(docker compose ps -a --format '{{.Service}}={{.State}}({{.Status}})' | tr '\n' ' ')"
+            for s in postgres redis minio minio-init api cloud-worker web; do
+              lg="$(docker compose logs --tail=15 "$s" 2>&1 | tr '\n' ' ' | cut -c1-450)"
+              echo "::error title=logs-${s}::${lg}"
             done
-          done
+            docker compose ps -a
+            exit 1
+          fi
           test "$(docker inspect --format='{{.State.ExitCode}}' "$(docker compose ps -a -q minio-init)")" = "0"
           curl -sf http://127.0.0.1:8000/api/v1/health/ready | python3 -c '
           import json, sys
@@ -212,7 +201,7 @@ jobs:
           version: 10.33.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "20.18.3"
+          node-version: "22"
           cache: "pnpm"
       - name: Run Playwright E2E against live Docker Compose stack
         env:

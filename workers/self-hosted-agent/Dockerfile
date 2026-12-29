@@ -12,7 +12,8 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
 
 WORKDIR /app
 COPY workers/self-hosted-agent/requirements.lock /app/requirements.lock
-RUN pip install --no-cache-dir -r /app/requirements.lock
+RUN pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel>=0.46.2" "jaraco.context>=6.1.0" && \
+    pip install --no-cache-dir -r /app/requirements.lock
 
 COPY --chown=vlsiagent:vlsiagent workers/common/vlsi_worker_common /app/vlsi_worker_common
 COPY --chown=vlsiagent:vlsiagent workers/reference-worker/reference_worker /app/reference_worker
