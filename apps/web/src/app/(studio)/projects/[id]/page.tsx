@@ -25,16 +25,7 @@ import {
   StatusPill,
   Textarea,
 } from "@vlsi-studio/ui";
-import {
-  ArrowLeft,
-  Download,
-  FileCode2,
-  Lock,
-  Play,
-  Plus,
-  StopCircle,
-  Upload,
-} from "lucide-react";
+import { ArrowLeft, Download, FileCode2, Lock, Play, Plus, StopCircle, Upload } from "lucide-react";
 import { CodeViewer } from "@/components/CodeViewer";
 import { apiClient } from "@/lib/api";
 
@@ -55,9 +46,7 @@ export default function ProjectDetailPage() {
   const [fileLoading, setFileLoading] = React.useState(false);
 
   const [jobs, setJobs] = React.useState<EdaJob[]>([]);
-  const [selectedJobId, setSelectedJobId] = React.useState<string | null>(
-    searchParams.get("job"),
-  );
+  const [selectedJobId, setSelectedJobId] = React.useState<string | null>(searchParams.get("job"));
   const [jobEvents, setJobEvents] = React.useState<JobEvent[]>([]);
   const [jobArtifacts, setJobArtifacts] = React.useState<Artifact[]>([]);
   const [artifactPreview, setArtifactPreview] = React.useState<{
@@ -114,9 +103,7 @@ export default function ProjectDetailPage() {
     try {
       const res = await apiClient.listRevisionFiles(revId);
       setFiles(res.items);
-      setSelectedFile((cur) =>
-        cur && res.items.some((f) => f.id === cur.id) ? cur : null,
-      );
+      setSelectedFile((cur) => (cur && res.items.some((f) => f.id === cur.id) ? cur : null));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load revision files");
     }
@@ -155,9 +142,7 @@ export default function ProjectDetailPage() {
       loadJobDetails(selectedJobId);
       apiClient
         .getJob(selectedJobId)
-        .then((updated) =>
-          setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j))),
-        )
+        .then((updated) => setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j))))
         .catch(() => {});
     });
     return disconnect;
@@ -333,9 +318,11 @@ export default function ProjectDetailPage() {
       {error ? <ErrorBanner message={error} onRetry={loadCore} /> : null}
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 border-b border-[#1e2430]">
+      <div role="tablist" className="flex items-center gap-1 border-b border-[#1e2430]">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "revisions"}
           onClick={() => setTab("revisions")}
           className={`px-3 py-2 text-xs font-medium border-b-2 cursor-pointer ${
             tab === "revisions"
@@ -347,6 +334,8 @@ export default function ProjectDetailPage() {
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "jobs"}
           onClick={() => setTab("jobs")}
           className={`px-3 py-2 text-xs font-medium border-b-2 cursor-pointer ${
             tab === "jobs"
@@ -392,9 +381,13 @@ export default function ProjectDetailPage() {
                       <StatusPill status={rev.status} />
                     </div>
                     <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[#64748b]">
-                      <span>{rev.file_count ?? 0} files</span>
                       <span>
-                        {rev.manifest_hash ? `sha256:${rev.manifest_hash.slice(0, 10)}` : "unsealed"}
+                        {rev.file_count ?? 0} {(rev.file_count ?? 0) === 1 ? "file" : "files"}
+                      </span>
+                      <span>
+                        {rev.manifest_hash
+                          ? `sha256:${rev.manifest_hash.slice(0, 10)}`
+                          : "unsealed"}
                       </span>
                     </div>
                   </button>
@@ -485,6 +478,7 @@ export default function ProjectDetailPage() {
                               href={apiClient.fileDownloadUrl(sf.id)}
                               className="text-[#60a5fa] hover:text-[#93c5fd]"
                               title="Download verified file"
+                              aria-label={`Download ${sf.relative_path}`}
                             >
                               <Download className="h-3.5 w-3.5" />
                             </a>
@@ -496,9 +490,16 @@ export default function ProjectDetailPage() {
 
                   {selectedFile ? (
                     <div className="space-y-1.5 pt-2">
-                      <div className="flex items-center justify-between font-mono text-[10px] text-[#94a3b8]">
-                        <span>{selectedFile.relative_path} (read-only Monaco inspector)</span>
-                        <span>sha256: {selectedFile.sha256_hash}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-[10px] text-[#94a3b8]">
+                        <span className="min-w-0 truncate">
+                          {selectedFile.relative_path} (read-only Monaco)
+                        </span>
+                        <span
+                          className="break-all sm:break-normal"
+                          title={selectedFile.sha256_hash}
+                        >
+                          sha256: {selectedFile.sha256_hash.slice(0, 16)}…
+                        </span>
                       </div>
                       {fileLoading ? (
                         <LoadingState label="Reading file content..." />
@@ -521,10 +522,14 @@ export default function ProjectDetailPage() {
           >
             <div className="flex flex-wrap items-end gap-3">
               <div className="min-w-[180px]">
-                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-[#64748b]">
+                <label
+                  htmlFor="job-revision"
+                  className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-[#94a3b8]"
+                >
                   Revision
                 </label>
                 <Select
+                  id="job-revision"
                   value={selectedRevId ?? ""}
                   onChange={(e) => setSelectedRevId(e.target.value)}
                 >
@@ -536,10 +541,17 @@ export default function ProjectDetailPage() {
                 </Select>
               </div>
               <div className="min-w-[180px]">
-                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-[#64748b]">
+                <label
+                  htmlFor="job-type"
+                  className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-[#94a3b8]"
+                >
                   Job Type
                 </label>
-                <Select value={jobType} onChange={(e) => setJobType(e.target.value as JobType)}>
+                <Select
+                  id="job-type"
+                  value={jobType}
+                  onChange={(e) => setJobType(e.target.value as JobType)}
+                >
                   <option value="REFERENCE">REFERENCE (M1 Active)</option>
                   <option value="SIMULATION">SIMULATION (Planned M2)</option>
                   <option value="SYNTHESIS">SYNTHESIS (Planned M2-M3)</option>
@@ -548,10 +560,14 @@ export default function ProjectDetailPage() {
                 </Select>
               </div>
               <div className="min-w-[160px]">
-                <label className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-[#64748b]">
+                <label
+                  htmlFor="job-worker-target"
+                  className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-[#94a3b8]"
+                >
                   Target Worker
                 </label>
                 <Select
+                  id="job-worker-target"
                   value={targetWorkerType}
                   onChange={(e) =>
                     setTargetWorkerType(e.target.value as "" | "CLOUD" | "SELF_HOSTED")
@@ -607,10 +623,13 @@ export default function ProjectDetailPage() {
             {/* Live events + logs + artifacts */}
             <div className="space-y-4 xl:col-span-7">
               <Panel
-                title={selectedJob ? `Execution Monitor · ${selectedJob.id.slice(0, 8)}` : "Execution Monitor"}
+                title={
+                  selectedJob
+                    ? `Execution Monitor · ${selectedJob.id.slice(0, 8)}`
+                    : "Execution Monitor"
+                }
                 actions={
-                  selectedJob &&
-                  ["QUEUED", "CLAIMED", "RUNNING"].includes(selectedJob.status) ? (
+                  selectedJob && ["QUEUED", "CLAIMED", "RUNNING"].includes(selectedJob.status) ? (
                     <Button
                       size="sm"
                       variant="danger"
@@ -652,7 +671,7 @@ export default function ProjectDetailPage() {
                         ) : (
                           jobEvents.map((ev) => (
                             <div key={ev.id} className="flex gap-2">
-                              <span className="text-[#475569] shrink-0">
+                              <span className="text-[#94a3b8] shrink-0">
                                 #{String(ev.sequence_number).padStart(2, "0")}
                               </span>
                               <span
@@ -699,20 +718,31 @@ export default function ProjectDetailPage() {
                                   size="sm"
                                   variant="secondary"
                                   onClick={async () => {
-                                    const res = await apiClient.fetchArtifactContent(art.id);
-                                    setArtifactPreview({
-                                      name: art.name,
-                                      content: res.content,
-                                      sha256: res.sha256 ?? art.sha256_hash,
-                                    });
+                                    try {
+                                      const res = await apiClient.fetchArtifactContent(art.id);
+                                      setArtifactPreview({
+                                        name: art.name,
+                                        content: res.content,
+                                        sha256: res.sha256 ?? art.sha256_hash,
+                                      });
+                                    } catch (err) {
+                                      setError(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "Failed to load artifact content",
+                                      );
+                                    }
                                   }}
                                 >
                                   Inspect
                                 </Button>
-                                <a href={apiClient.artifactDownloadUrl(art.id)}>
-                                  <Button size="sm" variant="ghost">
-                                    <Download className="h-3.5 w-3.5" />
-                                  </Button>
+                                <a
+                                  href={apiClient.artifactDownloadUrl(art.id)}
+                                  aria-label={`Download ${art.name}`}
+                                  title={`Download ${art.name}`}
+                                  className="inline-flex h-7 items-center justify-center rounded-[4px] border border-transparent px-2 text-xs text-[#9ca3af] hover:bg-[#141923] hover:text-[#f3f4f6]"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
                                 </a>
                               </div>
                             </div>
@@ -775,7 +805,11 @@ export default function ProjectDetailPage() {
         description={artifactPreview ? `SHA-256: ${artifactPreview.sha256}` : undefined}
       >
         {artifactPreview ? (
-          <CodeViewer filename={artifactPreview.name} content={artifactPreview.content} height="340px" />
+          <CodeViewer
+            filename={artifactPreview.name}
+            content={artifactPreview.content}
+            height="340px"
+          />
         ) : null}
       </Modal>
     </div>

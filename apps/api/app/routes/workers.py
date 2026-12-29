@@ -51,6 +51,7 @@ from app.services.job_service import (
     store_job_artifact,
     transition_job_status,
 )
+from app.services.state_machine import TERMINAL_JOB_STATUSES
 from app.services.storage import get_storage
 
 router = APIRouter(prefix="/workers", tags=["workers"])
@@ -256,6 +257,8 @@ def worker_post_event(
     db: Session = Depends(get_db),
 ) -> JobEventResponse:
     job = _assert_worker_owns_job(db, worker, job_id)
+    if job.status in TERMINAL_JOB_STATUSES:
+        raise AppError(409, "JOB_TERMINAL", "Cannot append events to a completed job")
     ev = append_job_event(
         db,
         job,
@@ -306,6 +309,8 @@ async def worker_upload_artifact(
     settings: Settings = Depends(get_settings),
 ) -> ArtifactResponse:
     job = _assert_worker_owns_job(db, worker, job_id)
+    if job.status in TERMINAL_JOB_STATUSES:
+        raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
     chunks: list[bytes] = []
     total = 0
     while chunk := await file.read(65536):

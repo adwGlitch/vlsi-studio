@@ -84,9 +84,10 @@ export class VlsiApiClient {
 
   constructor(options: VlsiApiClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-    this.wsBaseUrl = (
-      options.wsBaseUrl ?? this.baseUrl.replace(/^http/i, "ws")
-    ).replace(/\/+$/, "");
+    this.wsBaseUrl = (options.wsBaseUrl ?? this.baseUrl.replace(/^http/i, "ws")).replace(
+      /\/+$/,
+      "",
+    );
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
   }
 

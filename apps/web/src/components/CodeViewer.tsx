@@ -10,7 +10,12 @@ const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
 
 function inferLanguage(filename: string): string {
   const lower = filename.toLowerCase();
-  if (lower.endsWith(".sv") || lower.endsWith(".svh") || lower.endsWith(".v") || lower.endsWith(".vh")) {
+  if (
+    lower.endsWith(".sv") ||
+    lower.endsWith(".svh") ||
+    lower.endsWith(".v") ||
+    lower.endsWith(".vh")
+  ) {
     return "systemverilog";
   }
   if (lower.endsWith(".json")) return "json";
@@ -45,7 +50,7 @@ export function CodeViewer({
           scrollBeyondLastLine: false,
           wordWrap: "off",
           renderLineHighlight: "line",
-          fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+          fontFamily: "var(--font-mono), 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
         }}
       />
     </div>

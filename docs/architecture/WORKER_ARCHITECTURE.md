@@ -10,12 +10,14 @@
 ## Two Execution Modes
 
 ### 1. Cloud Reference Worker (`workers/cloud-worker` + `workers/reference-worker`)
+
 - Consumes `vlsi.jobs.execute_reference` Celery tasks over Redis.
 - Validates job revision sealing and allowlisted task name (`manifest_digest`).
 - Executes inside an isolated disposable workspace (or hardened Docker container).
 - Streams structured events and uploads `reference-report.json` with SHA-256 verification.
 
 ### 2. Self-Hosted Worker Agent (`workers/self-hosted-agent`)
+
 - Provisioned by an organization `ADMIN`/`OWNER` via `POST /api/v1/workers/provision`, which returns a one-time `wk_...` token (stored only as a SHA-256 hash in `workers.api_key_hash`).
 - Outbound-only HTTPS/HTTP lifecycle:
   1. `POST /api/v1/workers/register` — reports CPU, RAM, disk, platform, `inbound_ports_opened: false`, detected EDA tools, and locally available PDKs.

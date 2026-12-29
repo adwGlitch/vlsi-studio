@@ -37,11 +37,12 @@ export default async function PlannedModulePage({
         subtitle="Foundation & infrastructure milestone boundary"
       >
         <p className="text-xs leading-relaxed text-[#cbd5e1]">
-          This workbench is intentionally marked as a <strong className="text-[#fcd34d]">planned capability</strong>{" "}
-          for Milestone <strong>{info.milestone}</strong>. Per VLSI Studio engineering standards,
-          no simulated HDL execution, synthesis, timing, DRC/LVS, or layout output is mocked here.
-          Underlying orchestration APIs, immutable revision snapshots, object storage, and hybrid
-          worker contracts are already established in M1.
+          This workbench is intentionally marked as a{" "}
+          <strong className="text-[#fcd34d]">planned capability</strong> for Milestone{" "}
+          <strong>{info.milestone}</strong>. Per VLSI Studio engineering standards, no simulated HDL
+          execution, synthesis, timing, DRC/LVS, or layout output is mocked here. Underlying
+          orchestration APIs, immutable revision snapshots, object storage, and hybrid worker
+          contracts are already established in M1.
         </p>
         <div className="mt-4">
           <Link href="/projects">

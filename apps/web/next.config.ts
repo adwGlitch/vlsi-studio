@@ -6,11 +6,7 @@ const nextConfig: NextConfig = {
     process.env.NEXT_OUTPUT_STANDALONE === "true" || process.platform !== "win32"
       ? "standalone"
       : undefined,
-  transpilePackages: [
-    "@vlsi-studio/ui",
-    "@vlsi-studio/shared-types",
-    "@vlsi-studio/api-client",
-  ],
+  transpilePackages: ["@vlsi-studio/ui", "@vlsi-studio/shared-types", "@vlsi-studio/api-client"],
   async headers() {
     return [
       {

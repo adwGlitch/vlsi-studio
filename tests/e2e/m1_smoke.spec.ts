@@ -1,28 +1,41 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const SHOT_DIR = process.env.E2E_SCREENSHOT_DIR || "";
-const API_BASE = process.env.E2E_API_URL || "http://127.0.0.1:8000";
+const API_BASE = process.env.E2E_API_URL || "http://localhost:8000";
 
-async function snap(page: import("@playwright/test").Page, filename: string) {
+async function snap(page: Page, filename: string) {
   if (!SHOT_DIR) return;
   fs.mkdirSync(SHOT_DIR, { recursive: true });
   await page.screenshot({ path: path.join(SHOT_DIR, filename), fullPage: true });
 }
 
-test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, artifact, RBAC isolation", async ({
+async function assertNoHorizontalOverflow(page: Page) {
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1,
+  );
+  expect(overflow).toBe(false);
+}
+
+test("M1 full E2E: auth, negative validation, upload, seal, job, logs, artifact checksum, RBAC, mobile", async ({
   page,
 }) => {
   const ts = Date.now();
   const userAEmail = `e2e-owner-${ts}@example.com`;
   const userBEmail = `e2e-other-${ts}@example.com`;
   const password = "StrongPassword#2026";
-  const consoleErrors: string[] = [];
+  const unexpectedErrors: string[] = [];
+  let allowAuthErrors = true; // initial redirect probes /auth/me -> 401
 
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    if (msg.type() !== "error") return;
+    const text = msg.text();
+    if (allowAuthErrors && (text.includes("401") || text.includes("403") || text.includes("409"))) {
+      return;
+    }
+    unexpectedErrors.push(text);
   });
 
   // 1. Unauthenticated redirect to /login
@@ -30,23 +43,53 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
   await expect(page).toHaveURL(/\/login$/);
   await snap(page, "01-login.png");
 
-  // 2. Register User A
+  // 2. Negative test: invalid login shows error banner
+  await page.getByLabel("Work Email").fill("nobody@example.com");
+  await page.getByLabel("Password").fill("WrongPassword#123");
+  await page.getByRole("button", { name: /^sign in$/i }).click();
+  await expect(page.getByText(/invalid email or password/i)).toBeVisible();
+  await expect(page).toHaveURL(/\/login$/);
+
+  // 3. Register User A (also verify short password blocked by form constraint)
   await page.getByRole("link", { name: /create an account/i }).click();
   await expect(page).toHaveURL(/\/register$/);
   await page.getByLabel("Full Name").fill("Ada Lovelace");
   await page.getByLabel("Work Email").fill(userAEmail);
+  await page.getByLabel(/Password/i).fill("short");
+  const pwValid = await page
+    .getByLabel(/Password/i)
+    .evaluate((el: HTMLInputElement) => el.validity.valid);
+  expect(pwValid).toBe(false);
+
+  allowAuthErrors = false;
   await page.getByLabel(/Password/i).fill(password);
   await page.getByRole("button", { name: /create workspace/i }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByText(/Welcome back, Ada Lovelace/i)).toBeVisible();
 
-  // Verify HTTP-only cookie approach (zero auth tokens in localStorage)
-  const storedKeys = await page.evaluate(() => Object.keys(window.localStorage));
-  expect(storedKeys.join(" ")).not.toMatch(/token|jwt|session|password/i);
+  // Verify HTTP-only cookie approach (zero auth tokens in localStorage/sessionStorage/document.cookie)
+  const clientStorage = await page.evaluate(() => ({
+    ls: Object.keys(window.localStorage).join(" "),
+    ss: Object.keys(window.sessionStorage).join(" "),
+    ck: document.cookie,
+  }));
+  expect(clientStorage.ls).not.toMatch(/token|jwt|session|password/i);
+  expect(clientStorage.ss).not.toMatch(/token|jwt|session|password/i);
+  expect(clientStorage.ck).not.toMatch(/vlsi_access_token|vlsi_refresh_token/i);
 
-  // 3. Logout and Login explicitly
+  // 4. Logout session invalidation check + explicit login
   await page.getByRole("button", { name: /sign out/i }).click();
   await expect(page).toHaveURL(/\/login$/);
+  allowAuthErrors = true;
+  const meAfterLogout = await page.evaluate(async (base) => {
+    const r = await fetch(`${base}/api/v1/auth/me`, { credentials: "include" });
+    return r.status;
+  }, API_BASE);
+  expect(meAfterLogout).toBe(401);
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/login$/);
+  allowAuthErrors = false;
+
   await page.getByLabel("Work Email").fill(userAEmail);
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: /^sign in$/i }).click();
@@ -54,17 +97,19 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
   await expect(page.getByText(/Welcome back, Ada Lovelace/i)).toBeVisible();
   await snap(page, "02-dashboard.png");
 
-  // 4. Create Project
+  // 5. Negative check: whitespace-only project name rejected
   await page.getByRole("button", { name: /new project/i }).click();
-  await page.getByPlaceholder("e.g. rv32i-core").fill("RV32I Reference Core");
-  await page.getByPlaceholder("e.g. rv32i_top").fill("rv32i_top");
-  await page
-    .getByRole("dialog", { name: "Create Digital ASIC Project" })
-    .getByRole("button", { name: /create project/i })
-    .click();
+  const projDialog = page.getByRole("dialog", { name: "Create Digital ASIC Project" });
+  await projDialog.getByPlaceholder("e.g. rv32i-core").fill("   ");
+  await projDialog.getByRole("button", { name: /create project/i }).click();
+  await expect(projDialog.getByText(/project name are required/i)).toBeVisible();
+
+  // Create real project
+  await projDialog.getByPlaceholder("e.g. rv32i-core").fill("RV32I Reference Core");
+  await projDialog.getByPlaceholder("e.g. rv32i_top").fill("rv32i_top");
+  await projDialog.getByRole("button", { name: /create project/i }).click();
   await expect(page.getByText("RV32I Reference Core").first()).toBeVisible();
 
-  // 5. Open Project & capture URL for cross-tenant check later
   await page.getByRole("link", { name: "RV32I Reference Core" }).click();
   await expect(page).toHaveURL(/\/projects\/[0-9a-f-]+$/);
   const projectUrl = page.url();
@@ -72,14 +117,12 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
 
   // 6. Create Revision
   await page.getByRole("button", { name: /new revision/i }).click();
-  await page.getByPlaceholder("e.g. rev-001-baseline").fill("rev-001-baseline");
-  await page
-    .getByRole("dialog", { name: "Create Design Revision" })
-    .getByRole("button", { name: /create revision/i })
-    .click();
+  const revDialog = page.getByRole("dialog", { name: "Create Design Revision" });
+  await revDialog.getByPlaceholder("e.g. rev-001-baseline").fill("rev-001-baseline");
+  await revDialog.getByRole("button", { name: /create revision/i }).click();
   await expect(page.getByText("rev-001-baseline").first()).toBeVisible();
 
-  // 7. Upload RTL file
+  // 7. Upload RTL file & inspect deterministically in Monaco
   const rtlSource =
     "module rv32i_top(input logic clk, input logic rst_n, output logic [31:0] pc);\n" +
     "  always_ff @(posedge clk) pc <= rst_n ? pc + 32'd4 : 32'd0;\n" +
@@ -91,25 +134,57 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
     buffer: Buffer.from(rtlSource, "utf-8"),
   });
   await expect(page.getByText("rtl/rv32i_top.sv").first()).toBeVisible();
+  await expect(page.locator(".monaco-editor").first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".view-lines").first()).toContainText("rv32i_top");
 
-  // 8. Seal Revision
+  const fileHref = await page
+    .locator('a[href*="/files/"][href*="/download"]')
+    .first()
+    .getAttribute("href");
+  const fileId = fileHref?.match(/\/files\/([0-9a-f-]+)\/download/)?.[1] || "";
+  expect(fileId).toMatch(/^[0-9a-f-]{36}$/);
+
+  // 8. Negative check: submitting job on OPEN revision rejected (409)
+  allowAuthErrors = true;
+  await page.getByRole("tab", { name: /jobs & live logs/i }).click();
+  await page.getByRole("button", { name: /submit job/i }).click();
+  await expect(page.getByText(/sealed before submitting/i)).toBeVisible();
+  allowAuthErrors = false;
+  await page.getByRole("tab", { name: /revisions & files/i }).click();
+
+  // 9. Seal Revision
   page.once("dialog", (d) => d.accept());
   await page.getByRole("button", { name: /seal snapshot/i }).click();
   await expect(page.getByText("SEALED").first()).toBeVisible();
-  await page.getByText("rtl/rv32i_top.sv").first().click();
-  await page.waitForTimeout(1500);
   await snap(page, "03-project-revisions-monaco.png");
 
-  // 9. Submit Reference Job & verify live logs + status
+  // 10. Submit Reference Job & verify live logs + status
   await page.getByRole("button", { name: /run reference job/i }).click();
-  await expect(page.getByText("SUCCESS").first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("SUCCESS").first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText("[QUEUED]").first()).toBeVisible();
   await expect(page.getByText("[STARTED]").first()).toBeVisible();
   await expect(page.getByText("[COMPLETED]").first()).toBeVisible();
   await expect(page.getByText("reference-report.json", { exact: true })).toBeVisible();
   await snap(page, "04-project-jobs-logs.png");
 
-  // 10. Download Artifact & verify SHA-256 checksum
+  // 11. Download Artifact & verify exact SHA-256 matches server X-Content-SHA256 header
+  const artHref = await page
+    .locator('a[href*="/artifacts/"][href*="/download"]')
+    .first()
+    .getAttribute("href");
+  const artifactId = artHref?.match(/\/artifacts\/([0-9a-f-]+)\/download/)?.[1] || "";
+  expect(artifactId).toMatch(/^[0-9a-f-]{36}$/);
+
+  const headerSha = await page.evaluate(
+    async ({ base, aid }) => {
+      const r = await fetch(`${base}/api/v1/artifacts/${aid}/download`, {
+        credentials: "include",
+      });
+      return r.headers.get("X-Content-SHA256");
+    },
+    { base: API_BASE, aid: artifactId },
+  );
+
   const [download] = await Promise.all([
     page.waitForEvent("download"),
     page.locator('a[href*="/artifacts/"][href*="/download"]').first().click(),
@@ -119,6 +194,7 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
   const content = fs.readFileSync(dlPath!);
   const parsed = JSON.parse(content.toString("utf-8")) as {
     task: string;
+    job_id: string;
     file_count: number;
     total_lines: number;
   };
@@ -126,9 +202,19 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
   expect(parsed.file_count).toBe(1);
   expect(parsed.total_lines).toBe(3);
   const sha = crypto.createHash("sha256").update(content).digest("hex");
-  expect(sha).toHaveLength(64);
+  expect(sha).toBe(headerSha);
 
-  // 11. Settings & Planned Module honesty check
+  // Open Inspect modal & verify Monaco JSON + SHA-256
+  await page.getByRole("button", { name: "Inspect" }).first().click();
+  const modal = page.getByRole("dialog", { name: "reference-report.json" });
+  await expect(modal).toBeVisible();
+  await expect(modal.getByText(new RegExp(sha, "i"))).toBeVisible();
+  await expect(modal.locator(".view-lines").first()).toContainText("integrity_verified");
+  await snap(page, "04b-artifact-inspect-modal.png");
+  await page.keyboard.press("Escape");
+  await expect(modal).toBeHidden();
+
+  // 12. Settings & Planned Module honesty check + populated dashboard
   await page.goto("/settings");
   await expect(page.getByText(/HTTP-Only Cookie/i).first()).toBeVisible();
   await expect(page.getByText(/SkyWater SKY130 HD/i)).toBeVisible();
@@ -139,7 +225,32 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
   await expect(page.getByText(/Not Executed in M1/i)).toBeVisible();
   await snap(page, "06-synthesis-planned.png");
 
-  // 12. Logout User A & Register User B -> verify unauthorized access rejected
+  await page.goto("/");
+  await expect(page.getByText("RV32I Reference Core").first()).toBeVisible();
+  await snap(page, "02b-dashboard-populated.png");
+
+  // 13. Mobile viewport (390x844) responsive drawer & zero horizontal overflow checks
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await assertNoHorizontalOverflow(page);
+  await snap(page, "07-mobile-dashboard.png");
+
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(page.getByRole("link", { name: "Projects" }).first()).toBeVisible();
+  await snap(page, "08-mobile-drawer.png");
+  await page.getByRole("button", { name: "Close navigation" }).click();
+
+  await page.goto(projectUrl);
+  await assertNoHorizontalOverflow(page);
+  await snap(page, "09-mobile-project.png");
+  await page.goto("/settings");
+  await assertNoHorizontalOverflow(page);
+  await page.goto("/synthesis");
+  await assertNoHorizontalOverflow(page);
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // 14. Logout User A & Register User B -> verify cross-tenant 403 across project/file/artifact/job
   await page.goto("/");
   await page.getByRole("button", { name: /sign out/i }).click();
   await expect(page).toHaveURL(/\/login$/);
@@ -152,26 +263,26 @@ test("M1 full E2E: register, logout, login, project, upload, seal, job, logs, ar
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByText("RV32I Reference Core")).not.toBeVisible();
 
-  // Direct API request from User B's authenticated browser context must return 403
-  const status = await page.evaluate(
-    async ({ apiBase, pid }) => {
-      const res = await fetch(`${apiBase}/api/v1/projects/${pid}`, {
-        credentials: "include",
-      });
-      return res.status;
+  allowAuthErrors = true;
+  const rbacStatuses = await page.evaluate(
+    async ({ base, pid, fid, aid, jid }) => {
+      const check = async (p: string) =>
+        (await fetch(`${base}${p}`, { credentials: "include" })).status;
+      return {
+        project: await check(`/api/v1/projects/${pid}`),
+        file: await check(`/api/v1/files/${fid}/download`),
+        artifact: await check(`/api/v1/artifacts/${aid}/download`),
+        job: await check(`/api/v1/jobs/${jid}`),
+      };
     },
-    { apiBase: API_BASE, pid: projectId },
+    { base: API_BASE, pid: projectId, fid: fileId, aid: artifactId, jid: parsed.job_id },
   );
-  expect(status).toBe(403);
+  expect(rbacStatuses).toEqual({ project: 403, file: 403, artifact: 403, job: 403 });
 
-  // Navigating to User A's project URL shows error alert and never exposes project name
   await page.goto(projectUrl);
   await expect(page.getByText(/Insufficient project permissions/i)).toBeVisible();
   await expect(page.getByText("RV32I Reference Core")).not.toBeVisible();
+  allowAuthErrors = false;
 
-  // Zero unexpected console errors (allow expected 401 initial auth check & 403 cross-tenant test)
-  const unexpectedErrors = consoleErrors.filter(
-    (e) => !e.includes("403") && !e.includes("401 (Unauthorized)"),
-  );
   expect(unexpectedErrors).toEqual([]);
 });

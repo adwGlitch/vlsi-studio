@@ -97,7 +97,12 @@ class S3StorageBackend(StorageBackend):
             aws_secret_access_key=settings.s3_secret_key,
             region_name=settings.s3_region,
             use_ssl=settings.s3_use_ssl,
-            config=Config(signature_version="s3v4", connect_timeout=3, read_timeout=10),
+            config=Config(
+                signature_version="s3v4",
+                connect_timeout=3,
+                read_timeout=10,
+                s3={"addressing_style": "path"},
+            ),
         )
 
     def put_bytes(self, key: str, data: bytes, content_type: str) -> StoredObject:

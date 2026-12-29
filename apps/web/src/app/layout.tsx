@@ -7,8 +7,7 @@ const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mono" });
 
 export const metadata: Metadata = {
   title: "VLSI Studio — Digital ASIC EDA Platform",
-  description:
-    "Web-based Digital ASIC Electronic Design Automation foundation (Milestone M1).",
+  description: "Web-based Digital ASIC Electronic Design Automation foundation (Milestone M1).",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

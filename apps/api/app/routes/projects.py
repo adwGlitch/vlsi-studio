@@ -230,6 +230,26 @@ def delete_project(
         raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
     require_project_role(db, project, current_user.id, Role.ADMIN)
 
+    # Return explicit 409 instead of PostgreSQL trigger/FK 500 on immutable revisions or job history
+    from app.models import RevisionStatus
+
+    sealed_count = db.execute(
+        select(func.count(DesignRevision.id)).where(
+            DesignRevision.project_id == project.id,
+            DesignRevision.status == RevisionStatus.SEALED,
+        )
+    ).scalar_one()
+    job_count = db.execute(
+        select(func.count(EdaJob.id)).where(EdaJob.project_id == project.id)
+    ).scalar_one()
+    if sealed_count > 0 or job_count > 0:
+        raise AppError(
+            409,
+            "PROJECT_HAS_IMMUTABLE_HISTORY",
+            "Cannot delete a project containing sealed revisions or execution job history",
+            details={"sealed_revisions": sealed_count, "jobs": job_count},
+        )
+
     org_id = project.organization_id
     db.delete(project)
     record_audit_log(

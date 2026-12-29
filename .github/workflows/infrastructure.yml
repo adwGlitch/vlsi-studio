@@ -9,14 +9,228 @@ on:
 jobs:
   compose-and-docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate docker-compose.yml
         run: docker compose config --quiet
-      - name: Validate Dockerfiles (build check)
+      - name: Build standalone worker Dockerfiles
         run: |
-          docker build -f infrastructure/docker/api.Dockerfile -t vlsi-studio/api:ci .
-          docker build -f infrastructure/docker/worker.Dockerfile -t vlsi-studio/worker:ci .
           docker build -f workers/reference-worker/Dockerfile -t vlsi-studio/reference-task:ci .
           docker build -f workers/self-hosted-agent/Dockerfile -t vlsi-studio/self-hosted-agent:ci .
-          docker build -f infrastructure/docker/web.Dockerfile -t vlsi-studio/web:ci .
+      - name: Start full Docker Compose stack (PG 16, Redis 7, MinIO, API, Celery worker, Web)
+        run: |
+          docker compose up -d --build
+          for svc in postgres redis api web; do
+            echo "Waiting for healthy service: $svc"
+            for i in $(seq 1 60); do
+              status="$(docker inspect --format='{{.State.Health.Status}}' "$(docker compose ps -q "$svc")")"
+              if [ "$status" = "healthy" ]; then
+                echo "$svc is healthy"
+                break
+              fi
+              if [ "$i" -eq 60 ]; then
+                docker compose ps
+                docker compose logs "$svc"
+                exit 1
+              fi
+              sleep 2
+            done
+          done
+          test "$(docker inspect --format='{{.State.ExitCode}}' "$(docker compose ps -a -q minio-init)")" = "0"
+          curl -sf http://127.0.0.1:8000/api/v1/health/ready | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["status"] == "ready", data
+          for dep in ("database", "storage", "redis"):
+              assert data["dependencies"][dep]["status"] == "ok", data
+          print("Compose API readiness verified:", data)
+          '
+          docker compose ps
+      - name: Verify live Redis + Celery + PostgreSQL + MinIO job pipeline
+        run: |
+          python3 - <<'PY'
+          import hashlib, http.cookiejar, json, time, urllib.request, uuid
+
+          BASE = "http://localhost:8000/api/v1"
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+          def req(method, path, data=None, headers=None):
+              hdrs = {"X-Requested-With": "VLSI-Studio", **(headers or {})}
+              body = None
+              if data is not None and isinstance(data, (dict, list)):
+                  body = json.dumps(data).encode("utf-8")
+                  hdrs.setdefault("Content-Type", "application/json")
+              elif isinstance(data, (bytes, bytearray)):
+                  body = data
+              r = urllib.request.Request(f"{BASE}{path}", data=body, headers=hdrs, method=method)
+              with opener.open(r, timeout=15) as resp:
+                  return resp.status, dict(resp.headers), resp.read()
+
+          st, _, _ = req("POST", "/auth/register", {
+              "email": f"ci-{uuid.uuid4().hex[:8]}@example.com",
+              "password": "CiTestPassword!2026",
+              "full_name": "CI Stack User",
+          })
+          assert st == 201, st
+          _, _, orgs_raw = req("GET", "/organizations")
+          org_id = json.loads(orgs_raw)["items"][0]["id"]
+          _, _, proj_raw = req("POST", "/projects", {"organization_id": org_id, "name": "CI Stack Project"})
+          project_id = json.loads(proj_raw)["id"]
+          _, _, rev_raw = req("POST", f"/projects/{project_id}/revisions", {"label": "rev-1"})
+          revision_id = json.loads(rev_raw)["id"]
+
+          boundary = f"----vlsi-{uuid.uuid4().hex}"
+          rtl = b"module top(input wire clk, output wire q); assign q = clk; endmodule\n"
+          parts = [
+              f'--{boundary}\r\nContent-Disposition: form-data; name="relative_path"\r\n\r\nrtl/top.v\r\n'.encode(),
+              f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="top.v"\r\nContent-Type: text/plain\r\n\r\n'.encode()
+              + rtl + b"\r\n",
+              f"--{boundary}--\r\n".encode(),
+          ]
+          st, _, file_raw = req(
+              "POST",
+              f"/revisions/{revision_id}/files",
+              data=b"".join(parts),
+              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+          )
+          assert st == 201, st
+          assert json.loads(file_raw)["sha256_hash"] == hashlib.sha256(rtl).hexdigest()
+
+          _, _, sealed_raw = req("POST", f"/revisions/{revision_id}/seal")
+          assert json.loads(sealed_raw)["status"] == "SEALED"
+
+          # Verify deleting a project with sealed revisions returns clean 409 (not trigger 500)
+          try:
+              req("DELETE", f"/projects/{project_id}")
+              raise AssertionError("Expected 409 deleting project with sealed revision")
+          except urllib.error.HTTPError as exc:
+              assert exc.code == 409, f"Expected 409, got {exc.code}"
+
+          st, _, job_raw = req("POST", "/jobs", {
+              "project_id": project_id,
+              "revision_id": revision_id,
+              "job_type": "REFERENCE",
+              "config_json": {"task_name": "manifest_digest"},
+          })
+          assert st == 201, st
+          job_id = json.loads(job_raw)["id"]
+
+          deadline = time.time() + 60
+          job = {}
+          while time.time() < deadline:
+              _, _, jraw = req("GET", f"/jobs/{job_id}")
+              job = json.loads(jraw)
+              if job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
+                  break
+              time.sleep(1)
+          assert job.get("status") == "SUCCESS", f"Celery job failed: {job}"
+
+          _, _, arts_raw = req("GET", f"/jobs/{job_id}/artifacts")
+          art = json.loads(arts_raw)[0]
+          _, dl_hdrs, dl_bytes = req("GET", f"/artifacts/{art['id']}/download")
+          dl_sha = hashlib.sha256(dl_bytes).hexdigest()
+          assert dl_sha == art["sha256_hash"], (dl_sha, art["sha256_hash"])
+          assert dl_hdrs.get("X-Content-SHA256") == art["sha256_hash"], dl_hdrs
+          print(f"Celery + Redis + PostgreSQL + MinIO E2E PASSED (job={job_id}, sha256={dl_sha})")
+          PY
+      - name: Verify hardened Docker-isolated reference-worker container restrictions
+        run: |
+          set -euo pipefail
+          TMP_WS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_WS"; docker rm -f vlsi-ref-ci >/dev/null 2>&1 || true' EXIT
+          mkdir -p "$TMP_WS/input/files/rtl" "$TMP_WS/output"
+          printf 'module top(input wire a, output wire y); assign y = a; endmodule\n' > "$TMP_WS/input/files/rtl/top.v"
+          SHA="$(sha256sum "$TMP_WS/input/files/rtl/top.v" | awk '{print $1}')"
+          cat > "$TMP_WS/input/job.json" <<EOF
+          {
+            "job_id": "00000000-0000-0000-0000-000000000001",
+            "revision_id": "00000000-0000-0000-0000-000000000002",
+            "manifest": {"files": [{"relative_path": "rtl/top.v", "sha256_hash": "$SHA"}]},
+            "manifest_hash": "$SHA",
+            "task_name": "manifest_digest"
+          }
+          EOF
+          chmod 755 "$TMP_WS" "$TMP_WS/input" "$TMP_WS/input/files" "$TMP_WS/input/files/rtl"
+          chmod 644 "$TMP_WS/input/job.json" "$TMP_WS/input/files/rtl/top.v"
+          chmod 777 "$TMP_WS/output"
+
+          UID_OUT="$(docker run --rm --entrypoint id vlsi-studio/reference-task:ci -u)"
+          test "$UID_OUT" = "10001"
+
+          docker create --name vlsi-ref-ci \
+            --user=10001:10001 \
+            --network=none \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --pids-limit=64 \
+            --memory=256m \
+            --memory-swap=256m \
+            --cpus=0.5 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+            -v "$TMP_WS/input:/workspace/input:ro" \
+            -v "$TMP_WS/output:/workspace/output:rw" \
+            vlsi-studio/reference-task:ci
+
+          docker inspect vlsi-ref-ci | python3 -c '
+          import json, sys
+          info = json.load(sys.stdin)[0]
+          hc = info["HostConfig"]
+          assert hc["NetworkMode"] == "none", hc["NetworkMode"]
+          assert hc["ReadonlyRootfs"] is True, hc["ReadonlyRootfs"]
+          assert hc["CapDrop"] == ["ALL"], hc["CapDrop"]
+          assert hc["PidsLimit"] == 64, hc["PidsLimit"]
+          assert hc["Memory"] == 268435456, hc["Memory"]
+          assert hc["MemorySwap"] == 268435456, hc["MemorySwap"]
+          assert hc["NanoCpus"] == 500000000, hc["NanoCpus"]
+          assert any("no-new-privileges" in o for o in (hc.get("SecurityOpt") or [])), hc.get("SecurityOpt")
+          assert info["Config"]["User"] == "10001:10001", info["Config"]["User"]
+          print("Container HostConfig isolation verified OK")
+          '
+
+          set +e
+          docker start -a vlsi-ref-ci >/tmp/ref.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat /tmp/ref.log
+          test "$EXIT_CODE" = "0"
+          python3 -c "
+          import json
+          r = json.load(open('$TMP_WS/output/reference-report.json'))
+          assert r['isolation_mode'] == 'docker', r
+          assert r['files'][0]['sha256_hash'] == '$SHA', r
+          assert r['files'][0]['integrity_verified'] is True, r
+          print('Docker-isolated reference-report.json verified OK')
+          "
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20.18.3"
+          cache: "pnpm"
+      - name: Run Playwright E2E against live Docker Compose stack
+        env:
+          E2E_BASE_URL: http://localhost:3000
+          E2E_API_URL: http://localhost:8000
+          E2E_SCREENSHOT_DIR: playwright-screenshots
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium --with-deps
+          pnpm exec playwright test --reporter=list
+      - name: Upload Playwright screenshots and failure traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-artifacts
+          path: |
+            playwright-screenshots/
+            test-results/
+          if-no-files-found: ignore
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: |
+          docker compose logs --tail=60 || true
+          docker compose down -v --remove-orphans || true

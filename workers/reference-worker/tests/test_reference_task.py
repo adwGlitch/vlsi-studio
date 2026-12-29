@@ -58,6 +58,9 @@ def test_security_helpers_block_traversal_and_redact_secrets(tmp_path) -> None:
             raise AssertionError(f"Should have rejected {bad!r}")
         except ValueError:
             pass
-    redacted = redact_sensitive_text("token=supersecret123 Authorization: Bearer abc.def.ghi")
+    redacted = redact_sensitive_text(
+        'token=supersecret123 Authorization: Bearer abc.def.ghi {"password": "jsonpw"}'
+    )
     assert "supersecret123" not in redacted
     assert "abc.def.ghi" not in redacted
+    assert "jsonpw" not in redacted

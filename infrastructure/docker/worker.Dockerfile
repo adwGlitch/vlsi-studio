@@ -1,5 +1,5 @@
-# Pin immutable image digest in CI via: docker buildx imagetools inspect python:3.11.11-slim
-FROM python:3.11.11-slim
+# Verified Docker Hub OCI index digest (linux/amd64, linux/arm64/v8) — 2026-12-29
+FROM python:3.11.11-slim@sha256:081075da77b2b55c23c088251026fb69a7b2bf92471e491ff5fd75c192fd38e5
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -12,12 +12,12 @@ WORKDIR /app
 COPY apps/api/requirements.lock /app/apps/api/requirements.lock
 RUN pip install --no-cache-dir -r /app/apps/api/requirements.lock
 
-COPY apps/api /app/apps/api
-COPY workers/common /app/workers/common
-COPY workers/reference-worker /app/workers/reference-worker
-COPY workers/cloud-worker /app/workers/cloud-worker
-COPY engines/common /app/engines/common
-COPY core/vlsi-ir /app/core/vlsi-ir
+COPY --chown=vlsi:vlsi apps/api /app/apps/api
+COPY --chown=vlsi:vlsi workers/common /app/workers/common
+COPY --chown=vlsi:vlsi workers/reference-worker /app/workers/reference-worker
+COPY --chown=vlsi:vlsi workers/cloud-worker /app/workers/cloud-worker
+COPY --chown=vlsi:vlsi engines/common /app/engines/common
+COPY --chown=vlsi:vlsi core/vlsi-ir /app/core/vlsi-ir
 
 ENV PYTHONPATH=/app/apps/api:/app/workers/common:/app/workers/reference-worker:/app/workers/cloud-worker:/app/engines/common:/app/core/vlsi-ir
 

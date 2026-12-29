@@ -71,8 +71,14 @@ export function Panel({ title, subtitle, actions, className, children, ...props 
       {title || actions ? (
         <header className="flex items-center justify-between gap-3 border-b border-[#1e2430] px-4 py-2.5">
           <div className="min-w-0">
-            {title ? <h2 className="text-xs font-semibold tracking-wide text-[#f3f4f6] uppercase">{title}</h2> : null}
-            {subtitle ? <p className="text-[11px] text-[#7c879b] mt-0.5 truncate">{subtitle}</p> : null}
+            {title ? (
+              <h2 className="text-xs font-semibold tracking-wide text-[#f3f4f6]">{title}</h2>
+            ) : null}
+            {subtitle ? (
+              <p className="text-[11px] text-[#94a3b8] mt-0.5 truncate" title={subtitle}>
+                {subtitle}
+              </p>
+            ) : null}
           </div>
           {actions ? <div className="flex items-center gap-2 shrink-0">{actions}</div> : null}
         </header>
@@ -168,7 +174,7 @@ export function ErrorBanner({
     >
       <div className="flex items-center gap-2 min-w-0">
         <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-        <span className="truncate">{message}</span>
+        <span className="break-words">{message}</span>
       </div>
       {onRetry ? (
         <Button size="sm" variant="secondary" onClick={onRetry}>
@@ -268,11 +274,13 @@ export const Select = React.forwardRef<
   HTMLSelectElement,
   React.SelectHTMLAttributes<HTMLSelectElement>
 >(function Select({ className, children, ...props }, ref) {
+  const hasWidth = className ? /(?:^|\s)(?:[a-z]+:)?w-/.test(className) : false;
   return (
     <select
       ref={ref}
       className={cn(
-        "h-8 w-full rounded-[4px] border border-[#263042] bg-[#0a0d12] px-2.5 text-xs text-[#f3f4f6]",
+        "h-8 rounded-[4px] border border-[#263042] bg-[#0a0d12] px-2.5 text-xs text-[#f3f4f6]",
+        !hasWidth && "w-full",
         "focus:border-[#3b82f6] focus:outline-none focus:ring-1 focus:ring-[#3b82f6]/40",
         className,
       )}
