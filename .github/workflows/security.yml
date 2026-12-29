@@ -52,7 +52,23 @@ jobs:
           image-ref: "vlsi-studio/api:sec"
           severity: "CRITICAL,HIGH"
           ignore-unfixed: true
-          exit-code: "1"
+          format: "json"
+          output: "trivy-api.json"
+          exit-code: "0"
+      - name: Enforce Trivy API image findings
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          data = json.load(open("trivy-api.json"))
+          hits = []
+          for res in data.get("Results") or []:
+              for v in res.get("Vulnerabilities") or []:
+                  hits.append(f"{v['VulnerabilityID']}:{v['PkgName']}={v['InstalledVersion']}->{v.get('FixedVersion','?')}")
+          if hits:
+              print("::error title=Trivy API findings::" + " ".join(hits[:20]))
+              sys.exit(1)
+          print("Trivy API image clean")
+          PY
       - name: Trivy container image scan (worker)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

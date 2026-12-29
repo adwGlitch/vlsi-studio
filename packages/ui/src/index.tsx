@@ -25,9 +25,9 @@ export function Button({
       "bg-[#2563eb] text-white border border-[#3b82f6]/60 hover:bg-[#1d4ed8] focus-visible:ring-[#3b82f6]",
     secondary:
       "bg-[#141923] text-[#e5e7eb] border border-[#263042] hover:bg-[#1b2230] hover:border-[#37455f]",
-    ghost: "bg-transparent text-[#9ca3af] border border-transparent hover:bg-[#141923] hover:text-[#f3f4f6]",
-    danger:
-      "bg-[#7f1d1d]/30 text-[#fca5a5] border border-[#991b1b]/60 hover:bg-[#991b1b]/45",
+    ghost:
+      "bg-transparent text-[#9ca3af] border border-transparent hover:bg-[#141923] hover:text-[#f3f4f6]",
+    danger: "bg-[#7f1d1d]/30 text-[#fca5a5] border border-[#991b1b]/60 hover:bg-[#991b1b]/45",
   };
   const sizes: Record<NonNullable<ButtonProps["size"]>, string> = {
     sm: "h-7 px-2.5 text-xs gap-1.5",
@@ -62,10 +62,7 @@ export interface PanelProps extends React.HTMLAttributes<HTMLDivElement> {
 export function Panel({ title, subtitle, actions, className, children, ...props }: PanelProps) {
   return (
     <section
-      className={cn(
-        "rounded-[6px] border border-[#1e2430] bg-[#0f131a] text-[#e5e7eb]",
-        className,
-      )}
+      className={cn("rounded-[6px] border border-[#1e2430] bg-[#0f131a] text-[#e5e7eb]", className)}
       {...props}
     >
       {title || actions ? (
@@ -126,7 +123,8 @@ export function StatusPill({ status }: { status: string }) {
   if (["SUCCESS", "ONLINE", "SEALED", "READY", "OK"].includes(upper)) tone = "green";
   else if (["RUNNING", "CLAIMED", "BUSY"].includes(upper)) tone = "blue";
   else if (["QUEUED", "OPEN", "DEGRADED", "DRAINING"].includes(upper)) tone = "amber";
-  else if (["FAILED", "TIMEOUT", "OFFLINE", "CANCELLED", "ERROR", "NOT_READY"].includes(upper)) tone = "red";
+  else if (["FAILED", "TIMEOUT", "OFFLINE", "CANCELLED", "ERROR", "NOT_READY"].includes(upper))
+    tone = "red";
   return <Badge tone={tone}>{upper}</Badge>;
 }
 
@@ -160,13 +158,7 @@ export function LoadingState({ label = "Loading..." }: { label?: string }) {
   );
 }
 
-export function ErrorBanner({
-  message,
-  onRetry,
-}: {
-  message: string;
-  onRetry?: () => void;
-}) {
+export function ErrorBanner({ message, onRetry }: { message: string; onRetry?: () => void }) {
   return (
     <div
       role="alert"

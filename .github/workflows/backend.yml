@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16.8-alpine@sha256:3b057e1c2c6dfee60a30950096f3fab33be141dbb0fdd7af3d477083de94166c
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_DB: vlsi_studio_ci
           POSTGRES_USER: vlsi
@@ -47,7 +47,7 @@ jobs:
         run: |
           docker volume create minio-ci-data
           docker run --rm -v minio-ci-data:/data \
-            python:3.11.11-slim@sha256:081075da77b2b55c23c088251026fb69a7b2bf92471e491ff5fd75c192fd38e5 \
+            python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d \
             python -c "import os; os.chown('/data', 65532, 65532)"
           docker run -d --name minio-ci -p 127.0.0.1:9000:9000 \
             -v minio-ci-data:/data \
