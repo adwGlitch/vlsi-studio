@@ -43,8 +43,8 @@ jobs:
           docker compose ps
       - name: Verify live Redis + Celery + PostgreSQL + MinIO job pipeline
         run: |
-          python3 - <<'PY'
-          import hashlib, http.cookiejar, json, time, urllib.request, uuid
+          if ! python3 - <<'PY'
+          import hashlib, http.cookiejar, json, time, traceback, urllib.error, urllib.request, uuid
 
           BASE = "http://localhost:8000/api/v1"
           jar = http.cookiejar.CookieJar()
@@ -60,75 +60,87 @@ jobs:
                   body = data
               r = urllib.request.Request(f"{BASE}{path}", data=body, headers=hdrs, method=method)
               with opener.open(r, timeout=15) as resp:
-                  return resp.status, dict(resp.headers), resp.read()
+                  return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
 
-          st, _, _ = req("POST", "/auth/register", {
-              "email": f"ci-{uuid.uuid4().hex[:8]}@example.com",
-              "password": "CiTestPassword!2026",
-              "full_name": "CI Stack User",
-          })
-          assert st == 201, st
-          _, _, orgs_raw = req("GET", "/organizations")
-          org_id = json.loads(orgs_raw)["items"][0]["id"]
-          _, _, proj_raw = req("POST", "/projects", {"organization_id": org_id, "name": "CI Stack Project"})
-          project_id = json.loads(proj_raw)["id"]
-          _, _, rev_raw = req("POST", f"/projects/{project_id}/revisions", {"label": "rev-1"})
-          revision_id = json.loads(rev_raw)["id"]
-
-          boundary = f"----vlsi-{uuid.uuid4().hex}"
-          rtl = b"module top(input wire clk, output wire q); assign q = clk; endmodule\n"
-          parts = [
-              f'--{boundary}\r\nContent-Disposition: form-data; name="relative_path"\r\n\r\nrtl/top.v\r\n'.encode(),
-              f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="top.v"\r\nContent-Type: text/plain\r\n\r\n'.encode()
-              + rtl + b"\r\n",
-              f"--{boundary}--\r\n".encode(),
-          ]
-          st, _, file_raw = req(
-              "POST",
-              f"/revisions/{revision_id}/files",
-              data=b"".join(parts),
-              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-          )
-          assert st == 201, st
-          assert json.loads(file_raw)["sha256_hash"] == hashlib.sha256(rtl).hexdigest()
-
-          _, _, sealed_raw = req("POST", f"/revisions/{revision_id}/seal")
-          assert json.loads(sealed_raw)["status"] == "SEALED"
-
-          # Verify deleting a project with sealed revisions returns clean 409 (not trigger 500)
           try:
-              req("DELETE", f"/projects/{project_id}")
-              raise AssertionError("Expected 409 deleting project with sealed revision")
-          except urllib.error.HTTPError as exc:
-              assert exc.code == 409, f"Expected 409, got {exc.code}"
+              st, _, _ = req("POST", "/auth/register", {
+                  "email": f"ci-{uuid.uuid4().hex[:8]}@example.com",
+                  "password": "CiTestPassword!2026",
+                  "full_name": "CI Stack User",
+              })
+              assert st == 201, st
+              _, _, orgs_raw = req("GET", "/organizations")
+              org_id = json.loads(orgs_raw)["items"][0]["id"]
+              _, _, proj_raw = req("POST", "/projects", {"organization_id": org_id, "name": "CI Stack Project"})
+              project_id = json.loads(proj_raw)["id"]
+              _, _, rev_raw = req("POST", f"/projects/{project_id}/revisions", {"label": "rev-1"})
+              revision_id = json.loads(rev_raw)["id"]
 
-          st, _, job_raw = req("POST", "/jobs", {
-              "project_id": project_id,
-              "revision_id": revision_id,
-              "job_type": "REFERENCE",
-              "config_json": {"task_name": "manifest_digest"},
-          })
-          assert st == 201, st
-          job_id = json.loads(job_raw)["id"]
+              boundary = f"----vlsi-{uuid.uuid4().hex}"
+              rtl = b"module top(input wire clk, output wire q); assign q = clk; endmodule\n"
+              parts = [
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="relative_path"\r\n\r\nrtl/top.v\r\n'.encode(),
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="top.v"\r\nContent-Type: text/plain\r\n\r\n'.encode()
+                  + rtl + b"\r\n",
+                  f"--{boundary}--\r\n".encode(),
+              ]
+              st, _, file_raw = req(
+                  "POST",
+                  f"/revisions/{revision_id}/files",
+                  data=b"".join(parts),
+                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              )
+              assert st == 201, st
+              assert json.loads(file_raw)["sha256_hash"] == hashlib.sha256(rtl).hexdigest()
 
-          deadline = time.time() + 60
-          job = {}
-          while time.time() < deadline:
-              _, _, jraw = req("GET", f"/jobs/{job_id}")
-              job = json.loads(jraw)
-              if job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
-                  break
-              time.sleep(1)
-          assert job.get("status") == "SUCCESS", f"Celery job failed: {job}"
+              _, _, sealed_raw = req("POST", f"/revisions/{revision_id}/seal")
+              assert json.loads(sealed_raw)["status"] == "SEALED"
 
-          _, _, arts_raw = req("GET", f"/jobs/{job_id}/artifacts")
-          art = json.loads(arts_raw)[0]
-          _, dl_hdrs, dl_bytes = req("GET", f"/artifacts/{art['id']}/download")
-          dl_sha = hashlib.sha256(dl_bytes).hexdigest()
-          assert dl_sha == art["sha256_hash"], (dl_sha, art["sha256_hash"])
-          assert dl_hdrs.get("X-Content-SHA256") == art["sha256_hash"], dl_hdrs
-          print(f"Celery + Redis + PostgreSQL + MinIO E2E PASSED (job={job_id}, sha256={dl_sha})")
+              # Verify deleting a project with sealed revisions returns clean 409 (not trigger 500)
+              try:
+                  req("DELETE", f"/projects/{project_id}")
+                  raise AssertionError("Expected 409 deleting project with sealed revision")
+              except urllib.error.HTTPError as exc:
+                  assert exc.code == 409, f"Expected 409, got {exc.code}"
+
+              st, _, job_raw = req("POST", "/jobs", {
+                  "project_id": project_id,
+                  "revision_id": revision_id,
+                  "job_type": "REFERENCE",
+                  "config_json": {"task_name": "manifest_digest"},
+              })
+              assert st == 201, st
+              job_id = json.loads(job_raw)["id"]
+
+              deadline = time.time() + 60
+              job = {}
+              while time.time() < deadline:
+                  _, _, jraw = req("GET", f"/jobs/{job_id}")
+                  job = json.loads(jraw)
+                  if job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
+                      break
+                  time.sleep(1)
+              assert job.get("status") == "SUCCESS", f"Celery job failed: {job}"
+
+              _, _, arts_raw = req("GET", f"/jobs/{job_id}/artifacts")
+              art = json.loads(arts_raw)[0]
+              _, dl_hdrs, dl_bytes = req("GET", f"/artifacts/{art['id']}/download")
+              dl_sha = hashlib.sha256(dl_bytes).hexdigest()
+              assert dl_sha == art["sha256_hash"], (dl_sha, art["sha256_hash"])
+              assert dl_hdrs.get("x-content-sha256") == art["sha256_hash"], dl_hdrs
+              print(f"Celery + Redis + PostgreSQL + MinIO E2E PASSED (job={job_id}, sha256={dl_sha})")
+          except Exception as exc:
+              msg = " ".join(traceback.format_exc().splitlines()[-4:])[:500]
+              print(f"::error title=step6-pipeline-error::{msg}")
+              raise
           PY
+          then
+            cw="$(docker compose logs --tail=15 cloud-worker 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            ap="$(docker compose logs --tail=15 api 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            echo "::error title=cloud-worker-tail::${cw}"
+            echo "::error title=api-tail::${ap}"
+            exit 1
+          fi
       - name: Verify hardened Docker-isolated reference-worker container restrictions
         run: |
           set -euo pipefail

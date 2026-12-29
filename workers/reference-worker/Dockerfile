@@ -7,8 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
     rm -rf /var/lib/apt/lists/* && \
-    pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel>=0.46.2" "jaraco.context>=6.1.0" && \
-    rm -rf /usr/local/lib/python3.11/ensurepip/_bundled && \
+    python -m pip uninstall -y setuptools wheel pip && \
+    rm -rf /usr/local/lib/python3.11/ensurepip /usr/local/bin/pip* && \
     groupadd --system --gid 10001 vlsi && \
     useradd --system --uid 10001 --gid vlsi --home /nonexistent --shell /usr/sbin/nologin vlsi && \
     mkdir -p /app /workspace/input /workspace/output && \
