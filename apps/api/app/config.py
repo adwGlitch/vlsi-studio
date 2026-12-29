@@ -1,0 +1,98 @@
+"""Application configuration loaded from environment variables."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="VLSI_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Application
+    env: Literal["development", "test", "staging", "production"] = "development"
+    app_name: str = "VLSI Studio API"
+    app_version: str = "0.1.0-m1"
+    debug: bool = False
+    log_level: str = "INFO"
+    api_prefix: str = "/api/v1"
+    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    trusted_hosts: list[str] = ["localhost", "127.0.0.1", "api", "testserver"]
+
+    # Security & Auth
+    jwt_secret_key: str = "dev-only-insecure-secret-change-me-at-least-32-bytes"  # noqa: S105
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 7
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    cookie_domain: str | None = None
+    access_cookie_name: str = "vlsi_access_token"
+    refresh_cookie_name: str = "vlsi_refresh_token"
+    enforce_csrf_header: bool = True
+
+    # Database
+    database_url: str = "postgresql+psycopg://vlsi:vlsi_dev_password@localhost:5432/vlsi_studio"
+    database_echo: bool = False
+
+    # Redis & Celery
+    redis_url: str = "redis://localhost:6379/0"
+    celery_broker_url: str = "redis://localhost:6379/0"
+    celery_result_backend: str = "redis://localhost:6379/1"
+    celery_task_always_eager: bool = False
+    event_bus_backend: Literal["redis", "memory"] = "redis"
+
+    # Storage (S3/MinIO or local dev fallback)
+    storage_backend: Literal["s3", "local"] = "s3"
+    s3_endpoint_url: str | None = "http://localhost:9000"
+    s3_public_endpoint_url: str | None = "http://localhost:9000"
+    s3_access_key: str = "minioadmin"
+    s3_secret_key: str = "minioadmin_dev_password"  # noqa: S105
+    s3_region: str = "us-east-1"
+    s3_bucket: str = "vlsi-studio"
+    s3_use_ssl: bool = False
+    local_storage_path: str = ".local-storage"
+    max_upload_bytes: int = 10 * 1024 * 1024  # 10 MiB
+
+    # Workers & Job Orchestration
+    worker_bootstrap_token: str = "dev-only-bootstrap-token-replace-in-prod"  # noqa: S105
+    job_default_timeout_seconds: int = 300
+    job_max_retries: int = 2
+    job_lease_seconds: int = 120
+    worker_heartbeat_timeout_seconds: int = 90
+    reference_execution_mode: Literal["docker", "restricted_local"] = "docker"
+    reference_image: str = "vlsi-studio/reference-task:0.1.0-m1"
+
+    @field_validator("cookie_domain", mode="before")
+    @classmethod
+    def _empty_domain_to_none(cls, value: object) -> object:
+        if value == "":
+            return None
+        return value
+
+    def validate_production_safety(self) -> None:
+        if self.env == "production":
+            if len(self.jwt_secret_key) < 32 or "insecure" in self.jwt_secret_key:
+                raise RuntimeError("VLSI_JWT_SECRET_KEY must be a >=32-char secret in production")
+            if not self.cookie_secure:
+                raise RuntimeError("VLSI_COOKIE_SECURE must be true in production")
+            if self.storage_backend != "s3":
+                raise RuntimeError("VLSI_STORAGE_BACKEND must be 's3' in production")
+            if "replace-in-prod" in self.worker_bootstrap_token:
+                raise RuntimeError("VLSI_WORKER_BOOTSTRAP_TOKEN must be replaced in production")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    settings = Settings()
+    settings.validate_production_safety()
+    return settings
