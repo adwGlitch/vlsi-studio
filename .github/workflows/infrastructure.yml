@@ -1,0 +1,22 @@
+name: Infrastructure CI
+
+on:
+  push:
+    branches: [main, develop, "feature/**"]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  compose-and-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml
+        run: docker compose config --quiet
+      - name: Validate Dockerfiles (build check)
+        run: |
+          docker build -f infrastructure/docker/api.Dockerfile -t vlsi-studio/api:ci .
+          docker build -f infrastructure/docker/worker.Dockerfile -t vlsi-studio/worker:ci .
+          docker build -f workers/reference-worker/Dockerfile -t vlsi-studio/reference-task:ci .
+          docker build -f workers/self-hosted-agent/Dockerfile -t vlsi-studio/self-hosted-agent:ci .
+          docker build -f infrastructure/docker/web.Dockerfile -t vlsi-studio/web:ci .
