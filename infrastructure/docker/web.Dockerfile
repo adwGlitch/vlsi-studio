@@ -30,7 +30,11 @@ COPY --from=deps /app/packages/api-client/node_modules ./packages/api-client/nod
 RUN pnpm --filter @vlsi-studio/web build
 
 FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
-RUN apk upgrade --no-cache
+# Remove package managers (npm/npx/corepack/yarn) not needed by the Next.js standalone runtime
+RUN apk upgrade --no-cache && \
+    rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /usr/local/bin/yarn /usr/local/bin/yarnpkg
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \

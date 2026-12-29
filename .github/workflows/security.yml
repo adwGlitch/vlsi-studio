@@ -98,7 +98,7 @@ jobs:
       - name: Enforce Trivy findings across all 5 images
         run: |
           python3 - <<'PY'
-          import json, os, sys
+          import json, os, subprocess, sys
           failed = False
           for name in ("api", "worker", "reference-task", "self-hosted-agent", "web"):
               path = f"trivy-{name}.json"
@@ -110,12 +110,20 @@ jobs:
               hits = []
               for res in data.get("Results") or []:
                   for v in res.get("Vulnerabilities") or []:
-                      hits.append(f"{v['VulnerabilityID']}:{v['PkgName']}={v['InstalledVersion']}->{v.get('FixedVersion','?')}@{v.get('PkgPath', res.get('Target',''))}")
+                      hits.append(f"{v['VulnerabilityID']}:{v['PkgName']}={v['InstalledVersion']}->{v.get('FixedVersion','?')}@{res.get('Target','')}")
+                      if name == "reference-task" and v["PkgName"] == "setuptools":
+                          print(f"::notice title=setuptools-detail::{json.dumps({'Target': res.get('Target'), 'Type': res.get('Type'), 'PkgID': v.get('PkgID'), 'PkgPath': v.get('PkgPath'), 'Layer': v.get('Layer')})}")
               if hits:
                   print(f"::error title=Trivy {name} findings::" + " ".join(hits[:20]))
                   failed = True
               else:
                   print(f"Trivy {name} image clean")
           if failed:
+              out = subprocess.run(
+                  ["docker", "run", "--rm", "--entrypoint", "python", "vlsi-studio/reference-task:sec", "-c",
+                   "import importlib.metadata as m, pathlib; print('ACTIVE:', m.version('setuptools'), [str(p) for p in pathlib.Path('/usr').rglob('*setuptools*')], [str(p) for p in pathlib.Path('/usr').rglob('*bom*')])"],
+                  capture_output=True, text=True, check=False,
+              )
+              print(f"::notice title=ref-setuptools-disk::rc={out.returncode} out={out.stdout.strip()} err={out.stderr.strip()}")
               sys.exit(1)
           PY
