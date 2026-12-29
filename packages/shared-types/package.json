@@ -1,0 +1,24 @@
+{
+  "name": "@vlsi-studio/shared-types",
+  "version": "0.1.0-m1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo \"shared-types lint via root/web\"",
+    "test": "echo \"shared-types covered via api-client/web tests\"",
+    "clean": "node -e \"console.log('clean')\""
+  },
+  "dependencies": {
+    "zod": "3.24.2"
+  },
+  "devDependencies": {
+    "typescript": "5.8.2"
+  }
+}
