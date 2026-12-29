@@ -1,5 +1,5 @@
-# Verified Docker Hub OCI index digest (node:20-alpine) — 2026-12-29
-FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS deps
+# Verified Docker Hub OCI index digest (node:22-alpine) — 2026-12-29
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS deps
 RUN apk upgrade --no-cache && npm install -g corepack@latest && corepack enable && corepack prepare pnpm@10.33.0 --activate
 WORKDIR /app
 
@@ -11,7 +11,7 @@ COPY packages/api-client/package.json packages/api-client/package.json
 
 RUN pnpm install --frozen-lockfile
 
-FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 RUN apk upgrade --no-cache && npm install -g corepack@latest && corepack enable && corepack prepare pnpm@10.33.0 --activate
 WORKDIR /app
 ARG NEXT_PUBLIC_API_URL=http://localhost:8000
@@ -29,7 +29,7 @@ COPY --from=deps /app/packages/shared-types/node_modules ./packages/shared-types
 COPY --from=deps /app/packages/api-client/node_modules ./packages/api-client/node_modules
 RUN pnpm --filter @vlsi-studio/web build
 
-FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS runner
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
 RUN apk upgrade --no-cache
 WORKDIR /app
 ENV NODE_ENV=production \

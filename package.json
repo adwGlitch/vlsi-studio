@@ -5,7 +5,7 @@
   "description": "VLSI Studio — Web-based Digital ASIC EDA Platform (Milestone M1 Foundation)",
   "packageManager": "pnpm@10.33.0",
   "engines": {
-    "node": ">=20.18.0",
+    "node": ">=22.0.0",
     "pnpm": ">=10.0.0"
   },
   "scripts": {
