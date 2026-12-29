@@ -1,0 +1,56 @@
+# Environments and secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+!infrastructure/**/*.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright_cache/
+htmlcov/
+.coverage
+coverage.xml
+*.sqlite
+*.sqlite3
+*.db
+
+# Node / Next.js / pnpm
+node_modules/
+.pnpm-store/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+.turbo/
+
+# Testing / Playwright
+playwright-report/
+test-results/
+blob-report/
+.vitest/
+
+# Local development storage & worker scratch
+.local-storage/
+.worker-scratch/
+tmp/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
