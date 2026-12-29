@@ -20,6 +20,9 @@ router = APIRouter(prefix="/ws", tags=["realtime"])
 
 def _authenticate_ws(websocket: WebSocket, db: Session) -> User | None:
     settings = get_settings()
+    origin = websocket.headers.get("origin")
+    if origin and origin not in settings.cors_origins:
+        return None
     token = websocket.cookies.get(settings.access_cookie_name)
     if not token:
         return None

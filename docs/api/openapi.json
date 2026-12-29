@@ -8,9 +8,7 @@
   "paths": {
     "/api/v1/health": {
       "get": {
-        "tags": [
-          "health"
-        ],
+        "tags": ["health"],
         "summary": "Health",
         "operationId": "health_api_v1_health_get",
         "responses": {
@@ -29,9 +27,7 @@
     },
     "/api/v1/health/ready": {
       "get": {
-        "tags": [
-          "health"
-        ],
+        "tags": ["health"],
         "summary": "Readiness",
         "operationId": "readiness_api_v1_health_ready_get",
         "responses": {
@@ -50,9 +46,7 @@
     },
     "/api/v1/metrics": {
       "get": {
-        "tags": [
-          "health"
-        ],
+        "tags": ["health"],
         "summary": "Metrics",
         "operationId": "metrics_api_v1_metrics_get",
         "responses": {
@@ -69,9 +63,7 @@
     },
     "/api/v1/auth/register": {
       "post": {
-        "tags": [
-          "auth"
-        ],
+        "tags": ["auth"],
         "summary": "Register",
         "operationId": "register_api_v1_auth_register_post",
         "parameters": [
@@ -128,9 +120,7 @@
     },
     "/api/v1/auth/login": {
       "post": {
-        "tags": [
-          "auth"
-        ],
+        "tags": ["auth"],
         "summary": "Login",
         "operationId": "login_api_v1_auth_login_post",
         "parameters": [
@@ -187,9 +177,7 @@
     },
     "/api/v1/auth/refresh": {
       "post": {
-        "tags": [
-          "auth"
-        ],
+        "tags": ["auth"],
         "summary": "Refresh",
         "operationId": "refresh_api_v1_auth_refresh_post",
         "parameters": [
@@ -236,9 +224,7 @@
     },
     "/api/v1/auth/logout": {
       "post": {
-        "tags": [
-          "auth"
-        ],
+        "tags": ["auth"],
         "summary": "Logout",
         "operationId": "logout_api_v1_auth_logout_post",
         "parameters": [
@@ -278,9 +264,7 @@
     },
     "/api/v1/auth/me": {
       "get": {
-        "tags": [
-          "auth"
-        ],
+        "tags": ["auth"],
         "summary": "Me",
         "operationId": "me_api_v1_auth_me_get",
         "responses": {
@@ -299,9 +283,7 @@
     },
     "/api/v1/organizations": {
       "post": {
-        "tags": [
-          "organizations"
-        ],
+        "tags": ["organizations"],
         "summary": "Create Organization",
         "operationId": "create_organization_api_v1_organizations_post",
         "parameters": [
@@ -356,9 +338,7 @@
         }
       },
       "get": {
-        "tags": [
-          "organizations"
-        ],
+        "tags": ["organizations"],
         "summary": "List Organizations",
         "operationId": "list_organizations_api_v1_organizations_get",
         "parameters": [
@@ -412,9 +392,7 @@
     },
     "/api/v1/organizations/{organization_id}": {
       "get": {
-        "tags": [
-          "organizations"
-        ],
+        "tags": ["organizations"],
         "summary": "Get Organization",
         "operationId": "get_organization_api_v1_organizations__organization_id__get",
         "parameters": [
@@ -455,9 +433,7 @@
     },
     "/api/v1/organizations/{organization_id}/members": {
       "get": {
-        "tags": [
-          "organizations"
-        ],
+        "tags": ["organizations"],
         "summary": "List Organization Members",
         "operationId": "list_organization_members_api_v1_organizations__organization_id__members_get",
         "parameters": [
@@ -500,9 +476,7 @@
         }
       },
       "post": {
-        "tags": [
-          "organizations"
-        ],
+        "tags": ["organizations"],
         "summary": "Add Organization Member",
         "operationId": "add_organization_member_api_v1_organizations__organization_id__members_post",
         "parameters": [
@@ -569,9 +543,7 @@
     },
     "/api/v1/organizations/{organization_id}/audit-logs": {
       "get": {
-        "tags": [
-          "organizations"
-        ],
+        "tags": ["organizations"],
         "summary": "List Organization Audit Logs",
         "operationId": "list_organization_audit_logs_api_v1_organizations__organization_id__audit_logs_get",
         "parameters": [
@@ -635,9 +607,7 @@
     },
     "/api/v1/pdks": {
       "get": {
-        "tags": [
-          "pdks"
-        ],
+        "tags": ["pdks"],
         "summary": "List Pdks",
         "operationId": "list_pdks_api_v1_pdks_get",
         "responses": {
@@ -658,9 +628,7 @@
         }
       },
       "post": {
-        "tags": [
-          "pdks"
-        ],
+        "tags": ["pdks"],
         "summary": "Create Pdk",
         "operationId": "create_pdk_api_v1_pdks_post",
         "parameters": [
@@ -717,9 +685,7 @@
     },
     "/api/v1/projects": {
       "post": {
-        "tags": [
-          "projects"
-        ],
+        "tags": ["projects"],
         "summary": "Create Project",
         "operationId": "create_project_api_v1_projects_post",
         "parameters": [
@@ -774,9 +740,7 @@
         }
       },
       "get": {
-        "tags": [
-          "projects"
-        ],
+        "tags": ["projects"],
         "summary": "List Projects",
         "operationId": "list_projects_api_v1_projects_get",
         "parameters": [
@@ -864,9 +828,7 @@
     },
     "/api/v1/projects/{project_id}": {
       "get": {
-        "tags": [
-          "projects"
-        ],
+        "tags": ["projects"],
         "summary": "Get Project",
         "operationId": "get_project_api_v1_projects__project_id__get",
         "parameters": [
@@ -905,9 +867,7 @@
         }
       },
       "patch": {
-        "tags": [
-          "projects"
-        ],
+        "tags": ["projects"],
         "summary": "Update Project",
         "operationId": "update_project_api_v1_projects__project_id__patch",
         "parameters": [
@@ -972,9 +932,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "projects"
-        ],
+        "tags": ["projects"],
         "summary": "Delete Project",
         "operationId": "delete_project_api_v1_projects__project_id__delete",
         "parameters": [
@@ -1024,9 +982,7 @@
     },
     "/api/v1/projects/{project_id}/revisions": {
       "post": {
-        "tags": [
-          "revisions"
-        ],
+        "tags": ["revisions"],
         "summary": "Create Revision",
         "operationId": "create_revision_api_v1_projects__project_id__revisions_post",
         "parameters": [
@@ -1091,9 +1047,7 @@
         }
       },
       "get": {
-        "tags": [
-          "revisions"
-        ],
+        "tags": ["revisions"],
         "summary": "List Revisions",
         "operationId": "list_revisions_api_v1_projects__project_id__revisions_get",
         "parameters": [
@@ -1157,9 +1111,7 @@
     },
     "/api/v1/revisions/{revision_id}": {
       "get": {
-        "tags": [
-          "revisions"
-        ],
+        "tags": ["revisions"],
         "summary": "Get Revision",
         "operationId": "get_revision_api_v1_revisions__revision_id__get",
         "parameters": [
@@ -1200,9 +1152,7 @@
     },
     "/api/v1/revisions/{revision_id}/seal": {
       "post": {
-        "tags": [
-          "revisions"
-        ],
+        "tags": ["revisions"],
         "summary": "Seal Revision",
         "operationId": "seal_revision_api_v1_revisions__revision_id__seal_post",
         "parameters": [
@@ -1259,9 +1209,7 @@
     },
     "/api/v1/revisions/{revision_id}/files": {
       "post": {
-        "tags": [
-          "files"
-        ],
+        "tags": ["files"],
         "summary": "Upload Revision File",
         "operationId": "upload_revision_file_api_v1_revisions__revision_id__files_post",
         "parameters": [
@@ -1326,9 +1274,7 @@
         }
       },
       "get": {
-        "tags": [
-          "files"
-        ],
+        "tags": ["files"],
         "summary": "List Revision Files",
         "operationId": "list_revision_files_api_v1_revisions__revision_id__files_get",
         "parameters": [
@@ -1369,9 +1315,7 @@
     },
     "/api/v1/files/{file_id}": {
       "get": {
-        "tags": [
-          "files"
-        ],
+        "tags": ["files"],
         "summary": "Get File Metadata",
         "operationId": "get_file_metadata_api_v1_files__file_id__get",
         "parameters": [
@@ -1412,9 +1356,7 @@
     },
     "/api/v1/files/{file_id}/download": {
       "get": {
-        "tags": [
-          "files"
-        ],
+        "tags": ["files"],
         "summary": "Download File",
         "operationId": "download_file_api_v1_files__file_id__download_get",
         "parameters": [
@@ -1453,9 +1395,7 @@
     },
     "/api/v1/jobs": {
       "post": {
-        "tags": [
-          "jobs"
-        ],
+        "tags": ["jobs"],
         "summary": "Create Job",
         "operationId": "create_job_api_v1_jobs_post",
         "parameters": [
@@ -1510,9 +1450,7 @@
         }
       },
       "get": {
-        "tags": [
-          "jobs"
-        ],
+        "tags": ["jobs"],
         "summary": "List Jobs",
         "operationId": "list_jobs_api_v1_jobs_get",
         "parameters": [
@@ -1599,9 +1537,7 @@
     },
     "/api/v1/jobs/{job_id}": {
       "get": {
-        "tags": [
-          "jobs"
-        ],
+        "tags": ["jobs"],
         "summary": "Get Job",
         "operationId": "get_job_api_v1_jobs__job_id__get",
         "parameters": [
@@ -1642,9 +1578,7 @@
     },
     "/api/v1/jobs/{job_id}/cancel": {
       "post": {
-        "tags": [
-          "jobs"
-        ],
+        "tags": ["jobs"],
         "summary": "Cancel Job",
         "operationId": "cancel_job_api_v1_jobs__job_id__cancel_post",
         "parameters": [
@@ -1701,9 +1635,7 @@
     },
     "/api/v1/jobs/{job_id}/events": {
       "get": {
-        "tags": [
-          "jobs"
-        ],
+        "tags": ["jobs"],
         "summary": "List Job Events",
         "operationId": "list_job_events_api_v1_jobs__job_id__events_get",
         "parameters": [
@@ -1748,9 +1680,7 @@
     },
     "/api/v1/jobs/{job_id}/artifacts": {
       "get": {
-        "tags": [
-          "jobs"
-        ],
+        "tags": ["jobs"],
         "summary": "List Job Artifacts",
         "operationId": "list_job_artifacts_api_v1_jobs__job_id__artifacts_get",
         "parameters": [
@@ -1795,9 +1725,7 @@
     },
     "/api/v1/artifacts/{artifact_id}/download": {
       "get": {
-        "tags": [
-          "jobs"
-        ],
+        "tags": ["jobs"],
         "summary": "Download Artifact",
         "operationId": "download_artifact_api_v1_artifacts__artifact_id__download_get",
         "parameters": [
@@ -1836,9 +1764,7 @@
     },
     "/api/v1/workers": {
       "get": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "List Workers",
         "operationId": "list_workers_api_v1_workers_get",
         "responses": {
@@ -1861,9 +1787,7 @@
     },
     "/api/v1/workers/provision": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Provision Self Hosted Worker",
         "operationId": "provision_self_hosted_worker_api_v1_workers_provision_post",
         "parameters": [
@@ -1920,9 +1844,7 @@
     },
     "/api/v1/workers/register": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Register Worker",
         "operationId": "register_worker_api_v1_workers_register_post",
         "parameters": [
@@ -1979,9 +1901,7 @@
     },
     "/api/v1/workers/heartbeat": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Worker Heartbeat",
         "operationId": "worker_heartbeat_api_v1_workers_heartbeat_post",
         "parameters": [
@@ -2038,9 +1958,7 @@
     },
     "/api/v1/workers/jobs/claim": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Worker Claim Job",
         "operationId": "worker_claim_job_api_v1_workers_jobs_claim_post",
         "parameters": [
@@ -2095,9 +2013,7 @@
     },
     "/api/v1/workers/jobs/{job_id}/files/{file_id}": {
       "get": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Worker Download Job File",
         "operationId": "worker_download_job_file_api_v1_workers_jobs__job_id__files__file_id__get",
         "parameters": [
@@ -2162,9 +2078,7 @@
     },
     "/api/v1/workers/jobs/{job_id}/events": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Worker Post Event",
         "operationId": "worker_post_event_api_v1_workers_jobs__job_id__events_post",
         "parameters": [
@@ -2231,9 +2145,7 @@
     },
     "/api/v1/workers/jobs/{job_id}/status": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Worker Update Job Status",
         "operationId": "worker_update_job_status_api_v1_workers_jobs__job_id__status_post",
         "parameters": [
@@ -2300,9 +2212,7 @@
     },
     "/api/v1/workers/jobs/{job_id}/artifacts": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Worker Upload Artifact",
         "operationId": "worker_upload_artifact_api_v1_workers_jobs__job_id__artifacts_post",
         "parameters": [
@@ -2369,9 +2279,7 @@
     },
     "/api/v1/workers/recover": {
       "post": {
-        "tags": [
-          "workers"
-        ],
+        "tags": ["workers"],
         "summary": "Trigger Recovery",
         "operationId": "trigger_recovery_api_v1_workers_recover_post",
         "parameters": [
@@ -2422,9 +2330,7 @@
     },
     "/api/v1/dashboard/summary": {
       "get": {
-        "tags": [
-          "dashboard"
-        ],
+        "tags": ["dashboard"],
         "summary": "Dashboard Summary",
         "operationId": "dashboard_summary_api_v1_dashboard_summary_get",
         "responses": {
@@ -2443,9 +2349,7 @@
     },
     "/api/v1/engines": {
       "get": {
-        "tags": [
-          "dashboard"
-        ],
+        "tags": ["dashboard"],
         "summary": "List Engines",
         "description": "Return the verified catalog of planned open-source EDA engine integrations.",
         "operationId": "list_engines_api_v1_engines_get",
@@ -2645,11 +2549,7 @@
       },
       "AuditStatus": {
         "type": "string",
-        "enum": [
-          "SUCCESS",
-          "DENIED",
-          "FAILURE"
-        ],
+        "enum": ["SUCCESS", "DENIED", "FAILURE"],
         "title": "AuditStatus"
       },
       "Body_upload_revision_file_api_v1_revisions__revision_id__files_post": {
@@ -2684,9 +2584,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "file"
-        ],
+        "required": ["file"],
         "title": "Body_upload_revision_file_api_v1_revisions__revision_id__files_post"
       },
       "Body_worker_upload_artifact_api_v1_workers_jobs__job_id__artifacts_post": {
@@ -2704,9 +2602,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "file"
-        ],
+        "required": ["file"],
         "title": "Body_worker_upload_artifact_api_v1_workers_jobs__job_id__artifacts_post"
       },
       "DashboardSummaryResponse": {
@@ -2812,13 +2708,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "status",
-          "service",
-          "version",
-          "environment",
-          "timestamp"
-        ],
+        "required": ["status", "service", "version", "environment", "timestamp"],
         "title": "HealthResponse"
       },
       "JobEventResponse": {
@@ -3109,15 +2999,7 @@
       },
       "JobStatus": {
         "type": "string",
-        "enum": [
-          "QUEUED",
-          "CLAIMED",
-          "RUNNING",
-          "SUCCESS",
-          "FAILED",
-          "CANCELLED",
-          "TIMEOUT"
-        ],
+        "enum": ["QUEUED", "CLAIMED", "RUNNING", "SUCCESS", "FAILED", "CANCELLED", "TIMEOUT"],
         "title": "JobStatus"
       },
       "JobSubmitRequest": {
@@ -3173,31 +3055,17 @@
           }
         },
         "type": "object",
-        "required": [
-          "project_id",
-          "revision_id"
-        ],
+        "required": ["project_id", "revision_id"],
         "title": "JobSubmitRequest"
       },
       "JobType": {
         "type": "string",
-        "enum": [
-          "REFERENCE",
-          "SIMULATION",
-          "SYNTHESIS",
-          "VERIFICATION",
-          "PHYSICAL_DESIGN"
-        ],
+        "enum": ["REFERENCE", "SIMULATION", "SYNTHESIS", "VERIFICATION", "PHYSICAL_DESIGN"],
         "title": "JobType"
       },
       "LogLevel": {
         "type": "string",
-        "enum": [
-          "DEBUG",
-          "INFO",
-          "WARNING",
-          "ERROR"
-        ],
+        "enum": ["DEBUG", "INFO", "WARNING", "ERROR"],
         "title": "LogLevel"
       },
       "LoginRequest": {
@@ -3215,10 +3083,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "email",
-          "password"
-        ],
+        "required": ["email", "password"],
         "title": "LoginRequest"
       },
       "OrganizationCreateRequest": {
@@ -3257,9 +3122,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "name"
-        ],
+        "required": ["name"],
         "title": "OrganizationCreateRequest"
       },
       "OrganizationMemberCreateRequest": {
@@ -3275,9 +3138,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "email"
-        ],
+        "required": ["email"],
         "title": "OrganizationMemberCreateRequest"
       },
       "OrganizationMemberResponse": {
@@ -3413,12 +3274,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "items",
-          "total",
-          "page",
-          "page_size"
-        ],
+        "required": ["items", "total", "page", "page_size"],
         "title": "PaginatedResponse[AuditLogResponse]"
       },
       "PaginatedResponse_JobResponse_": {
@@ -3444,12 +3300,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "items",
-          "total",
-          "page",
-          "page_size"
-        ],
+        "required": ["items", "total", "page", "page_size"],
         "title": "PaginatedResponse[JobResponse]"
       },
       "PaginatedResponse_OrganizationResponse_": {
@@ -3475,12 +3326,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "items",
-          "total",
-          "page",
-          "page_size"
-        ],
+        "required": ["items", "total", "page", "page_size"],
         "title": "PaginatedResponse[OrganizationResponse]"
       },
       "PaginatedResponse_ProjectResponse_": {
@@ -3506,12 +3352,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "items",
-          "total",
-          "page",
-          "page_size"
-        ],
+        "required": ["items", "total", "page", "page_size"],
         "title": "PaginatedResponse[ProjectResponse]"
       },
       "PaginatedResponse_RevisionResponse_": {
@@ -3537,12 +3378,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "items",
-          "total",
-          "page",
-          "page_size"
-        ],
+        "required": ["items", "total", "page", "page_size"],
         "title": "PaginatedResponse[RevisionResponse]"
       },
       "PaginatedResponse_SourceFileResponse_": {
@@ -3568,12 +3404,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "items",
-          "total",
-          "page",
-          "page_size"
-        ],
+        "required": ["items", "total", "page", "page_size"],
         "title": "PaginatedResponse[SourceFileResponse]"
       },
       "PdkCreateRequest": {
@@ -3663,11 +3494,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "name",
-          "slug",
-          "version"
-        ],
+        "required": ["name", "slug", "version"],
         "title": "PdkCreateRequest"
       },
       "PdkResponse": {
@@ -3825,10 +3652,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "organization_id",
-          "name"
-        ],
+        "required": ["organization_id", "name"],
         "title": "ProjectCreateRequest"
       },
       "ProjectResponse": {
@@ -4038,10 +3862,7 @@
       },
       "ProjectVisibility": {
         "type": "string",
-        "enum": [
-          "PRIVATE",
-          "ORGANIZATION"
-        ],
+        "enum": ["PRIVATE", "ORGANIZATION"],
         "title": "ProjectVisibility"
       },
       "ReadinessDependency": {
@@ -4074,9 +3895,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "status"
-        ],
+        "required": ["status"],
         "title": "ReadinessDependency"
       },
       "ReadinessResponse": {
@@ -4099,11 +3918,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "status",
-          "dependencies",
-          "timestamp"
-        ],
+        "required": ["status", "dependencies", "timestamp"],
         "title": "ReadinessResponse"
       },
       "RegisterRequest": {
@@ -4127,11 +3942,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "email",
-          "password",
-          "full_name"
-        ],
+        "required": ["email", "password", "full_name"],
         "title": "RegisterRequest"
       },
       "RevisionCreateRequest": {
@@ -4173,9 +3984,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "label"
-        ],
+        "required": ["label"],
         "title": "RevisionCreateRequest"
       },
       "RevisionResponse": {
@@ -4293,20 +4102,12 @@
       },
       "RevisionStatus": {
         "type": "string",
-        "enum": [
-          "OPEN",
-          "SEALED"
-        ],
+        "enum": ["OPEN", "SEALED"],
         "title": "RevisionStatus"
       },
       "Role": {
         "type": "string",
-        "enum": [
-          "OWNER",
-          "ADMIN",
-          "ENGINEER",
-          "VIEWER"
-        ],
+        "enum": ["OWNER", "ADMIN", "ENGINEER", "VIEWER"],
         "title": "Role"
       },
       "SourceFileResponse": {
@@ -4452,11 +4253,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "loc",
-          "msg",
-          "type"
-        ],
+        "required": ["loc", "msg", "type"],
         "title": "ValidationError"
       },
       "WorkerClaimedJobPayload": {
@@ -4490,12 +4287,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "job",
-          "manifest_hash",
-          "manifest_json",
-          "files"
-        ],
+        "required": ["job", "manifest_hash", "manifest_json", "files"],
         "title": "WorkerClaimedJobPayload"
       },
       "WorkerHeartbeatRequest": {
@@ -4548,9 +4340,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "message"
-        ],
+        "required": ["message"],
         "title": "WorkerJobEventCreateRequest"
       },
       "WorkerJobStatusUpdateRequest": {
@@ -4596,9 +4386,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "status"
-        ],
+        "required": ["status"],
         "title": "WorkerJobStatusUpdateRequest"
       },
       "WorkerProvisionRequest": {
@@ -4636,11 +4424,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "organization_id",
-          "name",
-          "hostname"
-        ],
+        "required": ["organization_id", "name", "hostname"],
         "title": "WorkerProvisionRequest"
       },
       "WorkerProvisionResponse": {
@@ -4654,10 +4438,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "worker",
-          "worker_token"
-        ],
+        "required": ["worker", "worker_token"],
         "title": "WorkerProvisionResponse"
       },
       "WorkerRegisterRequest": {
@@ -4710,10 +4491,7 @@
           }
         },
         "type": "object",
-        "required": [
-          "name",
-          "hostname"
-        ],
+        "required": ["name", "hostname"],
         "title": "WorkerRegisterRequest"
       },
       "WorkerResponse": {
@@ -4821,21 +4599,12 @@
       },
       "WorkerStatus": {
         "type": "string",
-        "enum": [
-          "ONLINE",
-          "BUSY",
-          "DEGRADED",
-          "OFFLINE",
-          "DRAINING"
-        ],
+        "enum": ["ONLINE", "BUSY", "DEGRADED", "OFFLINE", "DRAINING"],
         "title": "WorkerStatus"
       },
       "WorkerType": {
         "type": "string",
-        "enum": [
-          "CLOUD",
-          "SELF_HOSTED"
-        ],
+        "enum": ["CLOUD", "SELF_HOSTED"],
         "title": "WorkerType"
       }
     }

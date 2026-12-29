@@ -4,6 +4,7 @@
 - **Date:** 2026-12-29
 
 ## Decision
+
 All compute tasks run asynchronously outside HTTP request threads via an explicit persisted state machine (`QUEUED → CLAIMED → RUNNING → SUCCESS | FAILED | CANCELLED | TIMEOUT`) backed by Redis/Celery for cloud workers and outbound polling for self-hosted agents.
 
 - Every transition is validated by `app.services.state_machine.validate_job_transition`; terminal states accept zero outgoing transitions.
@@ -12,5 +13,6 @@ All compute tasks run asynchronously outside HTTP request threads via an explici
 - Arbitrary shell commands are forbidden; M1 executes only allowlisted `REFERENCE` (`manifest_digest`) tasks.
 
 ## Consequences
+
 - Predictable recovery from worker crashes and network partitions.
 - Auditable ordered `job_events` stream supporting real-time WebSocket replay.

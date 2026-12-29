@@ -56,7 +56,8 @@ export default function DashboardPage() {
             Welcome back, {user?.full_name ?? "Engineer"}
           </h1>
           <p className="mt-0.5 text-xs text-[#7c879b]">
-            Digital ASIC workspace overview — M1 foundation control plane with immutable revisions and hybrid workers.
+            Digital ASIC workspace overview — M1 foundation control plane with immutable revisions
+            and hybrid workers.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -230,7 +231,9 @@ export default function DashboardPage() {
                       className="rounded-[4px] border border-[#1e2430] bg-[#0a0d12] p-3"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-xs font-medium text-[#e2e8f0]">{w.name}</span>
+                        <span className="truncate text-xs font-medium text-[#e2e8f0]">
+                          {w.name}
+                        </span>
                         <StatusPill status={w.status} />
                       </div>
                       <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[#64748b]">

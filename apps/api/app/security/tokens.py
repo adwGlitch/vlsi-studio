@@ -75,9 +75,15 @@ def clear_auth_cookies(response: Response, settings: Settings) -> None:
         key=settings.access_cookie_name,
         domain=settings.cookie_domain,
         path="/",
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
     )
     response.delete_cookie(
         key=settings.refresh_cookie_name,
         domain=settings.cookie_domain,
         path=f"{settings.api_prefix}/auth",
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
     )

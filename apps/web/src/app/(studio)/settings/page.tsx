@@ -10,15 +10,7 @@ import type {
   Role,
   Worker,
 } from "@vlsi-studio/shared-types";
-import {
-  Badge,
-  Button,
-  ErrorBanner,
-  Input,
-  Panel,
-  Select,
-  StatusPill,
-} from "@vlsi-studio/ui";
+import { Badge, Button, ErrorBanner, Input, Panel, Select, StatusPill } from "@vlsi-studio/ui";
 import { Check, Copy, RefreshCw, Shield, Server } from "lucide-react";
 import { apiClient } from "@/lib/api";
 import { useStudioStore } from "@/lib/store";
@@ -132,11 +124,12 @@ export default function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex items-center justify-between border-b border-[#1e2430] pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1e2430] pb-4">
         <div>
           <h1 className="text-lg font-semibold text-[#f1f5f9]">Settings & Governance</h1>
           <p className="mt-0.5 text-xs text-[#7c879b]">
-            Session security, organization RBAC, self-hosted worker provisioning, PDK registry, and health checks.
+            Session security, organization RBAC, self-hosted worker provisioning, PDK registry, and
+            health checks.
           </p>
         </div>
         <Button variant="secondary" size="sm" onClick={load}>
@@ -283,10 +276,14 @@ export default function SettingsPage() {
         <div className="space-y-4">
           <form onSubmit={handleProvisionWorker} className="flex flex-wrap items-end gap-2.5">
             <div className="flex-1 min-w-[180px]">
-              <label className="mb-1 block font-mono text-[10px] uppercase text-[#64748b]">
+              <label
+                htmlFor="worker-name"
+                className="mb-1 block font-mono text-[10px] uppercase text-[#94a3b8]"
+              >
                 Worker Name
               </label>
               <Input
+                id="worker-name"
                 value={workerName}
                 onChange={(e) => setWorkerName(e.target.value)}
                 placeholder="lab-agent-01"
@@ -294,10 +291,14 @@ export default function SettingsPage() {
               />
             </div>
             <div className="flex-1 min-w-[180px]">
-              <label className="mb-1 block font-mono text-[10px] uppercase text-[#64748b]">
+              <label
+                htmlFor="worker-host"
+                className="mb-1 block font-mono text-[10px] uppercase text-[#94a3b8]"
+              >
                 Hostname
               </label>
               <Input
+                id="worker-host"
                 value={workerHost}
                 onChange={(e) => setWorkerHost(e.target.value)}
                 placeholder="eda-server.local"
@@ -356,10 +357,16 @@ export default function SettingsPage() {
       </Panel>
 
       {/* PDK Registry */}
-      <Panel title="PDK Configuration Registry" subtitle="Open baseline + private local-only PDK metadata">
+      <Panel
+        title="PDK Configuration Registry"
+        subtitle="Open baseline + private local-only PDK metadata"
+      >
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
           {pdks.map((pdk) => (
-            <div key={pdk.id} className="rounded-[4px] border border-[#1e2430] bg-[#0a0d12] p-3 text-xs">
+            <div
+              key={pdk.id}
+              className="rounded-[4px] border border-[#1e2430] bg-[#0a0d12] p-3 text-xs"
+            >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium text-[#e2e8f0]">{pdk.name}</span>
                 <Badge tone={pdk.is_private ? "amber" : "green"}>

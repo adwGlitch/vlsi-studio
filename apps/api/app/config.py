@@ -83,10 +83,20 @@ class Settings(BaseSettings):
         if self.env == "production":
             if len(self.jwt_secret_key) < 32 or "insecure" in self.jwt_secret_key:
                 raise RuntimeError("VLSI_JWT_SECRET_KEY must be a >=32-char secret in production")
+            if self.jwt_algorithm not in ("HS256", "HS384", "HS512"):
+                raise RuntimeError("VLSI_JWT_ALGORITHM must be a strong HMAC algorithm")
             if not self.cookie_secure:
                 raise RuntimeError("VLSI_COOKIE_SECURE must be true in production")
+            if self.debug:
+                raise RuntimeError("VLSI_DEBUG must be false in production")
+            if not self.enforce_csrf_header:
+                raise RuntimeError("VLSI_ENFORCE_CSRF_HEADER must be true in production")
             if self.storage_backend != "s3":
                 raise RuntimeError("VLSI_STORAGE_BACKEND must be 's3' in production")
+            if "minioadmin" in self.s3_secret_key or "dev_password" in self.s3_secret_key:
+                raise RuntimeError("VLSI_S3_SECRET_KEY must be replaced in production")
+            if "vlsi_dev_password" in self.database_url:
+                raise RuntimeError("VLSI_DATABASE_URL must not use default dev password")
             if "replace-in-prod" in self.worker_bootstrap_token:
                 raise RuntimeError("VLSI_WORKER_BOOTSTRAP_TOKEN must be replaced in production")
 

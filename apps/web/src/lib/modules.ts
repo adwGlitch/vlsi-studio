@@ -31,7 +31,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Dashboard",
     status: "active",
     milestone: "M1",
-    description: "Workspace summary, recent projects, execution telemetry, and worker fleet availability.",
+    description:
+      "Workspace summary, recent projects, execution telemetry, and worker fleet availability.",
     icon: "layout-dashboard",
   },
   {
@@ -41,7 +42,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Projects",
     status: "active",
     milestone: "M1",
-    description: "Digital ASIC projects, immutable sealed design revisions, file explorer, and reference jobs.",
+    description:
+      "Digital ASIC projects, immutable sealed design revisions, file explorer, and reference jobs.",
     icon: "folder-kanban",
   },
   {
@@ -51,7 +53,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "RTL Studio",
     status: "planned",
     milestone: "M2",
-    description: "Multi-file Verilog/SystemVerilog authoring IDE backed by Monaco Editor and Verilator lint diagnostics.",
+    description:
+      "Multi-file Verilog/SystemVerilog authoring IDE backed by Monaco Editor and Verilator lint diagnostics.",
     icon: "file-code-2",
     engines: [
       {
@@ -74,7 +77,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Circuits",
     status: "planned",
     milestone: "M2",
-    description: "Interactive schematic & RTL block-diagram canvas powered by React Flow and VLSI-IR.",
+    description:
+      "Interactive schematic & RTL block-diagram canvas powered by React Flow and VLSI-IR.",
     icon: "git-branch",
     engines: [
       {
@@ -103,7 +107,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Simulation",
     status: "planned",
     milestone: "M2",
-    description: "Containerized functional simulation jobs generating VCD/FST waveforms viewable in-browser.",
+    description:
+      "Containerized functional simulation jobs generating VCD/FST waveforms viewable in-browser.",
     icon: "activity",
     engines: [
       {
@@ -161,7 +166,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Synthesis",
     status: "planned",
     milestone: "M2-M3",
-    description: "RTL synthesis, technology mapping to SKY130/private PDKs, and custom VLSI-IR optimization.",
+    description:
+      "RTL synthesis, technology mapping to SKY130/private PDKs, and custom VLSI-IR optimization.",
     icon: "cpu",
     engines: [
       {
@@ -184,7 +190,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Physical",
     status: "planned",
     milestone: "M4",
-    description: "Automated RTL-to-GDSII flows: floorplanning, placement, CTS, routing, and signoff staging.",
+    description:
+      "Automated RTL-to-GDSII flows: floorplanning, placement, CTS, routing, and signoff staging.",
     icon: "grid-3x3",
     engines: [
       {
@@ -213,7 +220,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Layout",
     status: "planned",
     milestone: "M5",
-    description: "GDSII/OASIS physical layout inspection, DRC/LVS violation review, and WebGL/Three.js visualization.",
+    description:
+      "GDSII/OASIS physical layout inspection, DRC/LVS violation review, and WebGL/Three.js visualization.",
     icon: "layers",
     engines: [
       {
@@ -265,7 +273,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Silicon AI",
     status: "planned",
     milestone: "M6",
-    description: "Grounded AI-assisted engineering: timing triage, constraint drafting, and flow-parameter tuning.",
+    description:
+      "Grounded AI-assisted engineering: timing triage, constraint drafting, and flow-parameter tuning.",
     icon: "sparkles",
     deliverables: [
       "Artifact-grounded failure explanation (no hallucinated metrics)",
@@ -280,7 +289,8 @@ export const STUDIO_NAV_ITEMS: StudioNavItem[] = [
     shortLabel: "Settings",
     status: "active",
     milestone: "M1",
-    description: "User profile, organizations & RBAC members, self-hosted worker tokens, PDKs, audit logs, and health.",
+    description:
+      "User profile, organizations & RBAC members, self-hosted worker tokens, PDKs, audit logs, and health.",
     icon: "settings",
   },
 ];

@@ -30,9 +30,9 @@ celery_app.conf.update(
     task_track_started=True,
     task_always_eager=settings.celery_task_always_eager,
     task_eager_propagates=False,
-    broker_connection_retry_on_startup=False,
-    broker_connection_max_retries=1,
-    broker_transport_options={"socket_connect_timeout": 1, "socket_timeout": 1},
+    broker_connection_retry_on_startup=True,
+    broker_connection_max_retries=5,
+    broker_transport_options={"socket_connect_timeout": 5, "socket_timeout": None},
     timezone="UTC",
     enable_utc=True,
 )

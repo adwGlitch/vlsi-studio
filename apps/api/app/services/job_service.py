@@ -190,6 +190,8 @@ def claim_next_job(db: Session, worker: Worker) -> EdaJob | None:
             return None
         query = query.where(EdaJob.organization_id == worker.organization_id)
 
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        query = query.with_for_update(skip_locked=True)
     candidates = db.execute(query.limit(20)).scalars().all()
     for job in candidates:
         desired_type = job.payload_json.get("target_worker_type")

@@ -59,6 +59,7 @@ export default function RegisterPage() {
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
               placeholder="Ada Lovelace"
+              autoComplete="name"
               required
               minLength={2}
             />
@@ -76,6 +77,7 @@ export default function RegisterPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="ada@example.com"
+              autoComplete="email"
               required
             />
           </div>
@@ -92,6 +94,7 @@ export default function RegisterPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="At least 10 characters"
+              autoComplete="new-password"
               required
               minLength={10}
             />

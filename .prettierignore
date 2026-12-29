@@ -9,3 +9,5 @@ pnpm-lock.yaml
 .venv
 __pycache__
 .local-storage
+apps/web/next-env.d.ts
+docs/engineering/screenshots

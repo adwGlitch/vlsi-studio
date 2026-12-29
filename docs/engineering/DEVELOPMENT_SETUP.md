@@ -15,6 +15,7 @@ docker compose up --build
 ```
 
 Services started:
+
 - Web IDE: `http://localhost:3000`
 - FastAPI API / Swagger: `http://localhost:8000/api/v1/docs`
 - MinIO Console: `http://localhost:9001`

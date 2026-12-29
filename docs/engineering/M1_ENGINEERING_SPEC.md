@@ -6,6 +6,7 @@
 ## Scope Boundaries
 
 ### Delivered in M1
+
 - Monorepo workspace (pnpm + Python pyproject) with shared TypeScript types, API client, and dark IDE UI primitives.
 - FastAPI control plane (`/api/v1`) with PostgreSQL/SQLAlchemy 2.0/Alembic schema (13 required tables + `auth_sessions`).
 - Argon2id + HTTP-only cookie sessions with rotating refresh tokens, CSRF checks, and 4-role RBAC.
@@ -19,6 +20,7 @@
 - CI workflows (Frontend, Backend, Infrastructure, Security) and architectural documentation.
 
 ### Intentionally Deferred to M2+
+
 - Live HDL compilation, linting, simulation (Icarus Verilog, Verilator), waveform viewer.
 - Logic synthesis and mapping (Yosys), formal verification (SymbiYosys).
 - Physical design (OpenROAD, OpenLane 2 / LibreLane), DRC/LVS & GDSII/OASIS viewers (KLayout, Magic).

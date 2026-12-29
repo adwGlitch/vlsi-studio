@@ -21,6 +21,12 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
+            r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|authorization)["']?\s*[:=]\s*)(["'])([^"']+)\2"""
+        ),
+        r"\1\2[REDACTED]\2",
+    ),
+    (
+        re.compile(
             r"(?i)(password|passwd|secret|token|api[_-]?key|authorization)\s*([:=])\s*([^\s,;'\"]+)"
         ),
         r"\1\2[REDACTED]",
