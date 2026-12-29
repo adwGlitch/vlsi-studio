@@ -22,10 +22,12 @@ jobs:
         run: |
           if ! docker compose up -d --build --wait --wait-timeout 180; then
             echo "::error title=compose up failed::$(docker compose ps -a --format '{{.Service}}={{.State}}({{.Status}})' | tr '\n' ' ')"
-            for s in postgres redis minio minio-init api cloud-worker web; do
-              lg="$(docker compose logs --tail=15 "$s" 2>&1 | tr '\n' ' ' | cut -c1-450)"
-              echo "::error title=logs-${s}::${lg}"
-            done
+            ready="$(docker compose exec -T api python -c 'import urllib.request, urllib.error; exec("try:\n print(urllib.request.urlopen(\"http://127.0.0.1:8000/api/v1/health/ready\").read().decode())\nexcept urllib.error.HTTPError as e:\n print(e.code, e.read().decode())\nexcept Exception as e:\n print(type(e).__name__, e)")' 2>&1 | tr '\n' ' ' | cut -c1-450)"
+            echo "::error title=api-ready::${ready}"
+            apilog="$(docker compose logs --tail=12 api 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            echo "::error title=api-tail::${apilog}"
+            apihealth="$(docker inspect --format='{{range .State.Health.Log}}[{{.ExitCode}}]{{.Output}}{{end}}' "$(docker compose ps -a -q api)" 2>&1 | tr '\n' ' ' | cut -c1-450)"
+            echo "::error title=api-health-log::${apihealth}"
             docker compose ps -a
             exit 1
           fi
