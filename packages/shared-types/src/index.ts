@@ -58,7 +58,7 @@ export const ApiErrorDetailSchema = z.object({
   code: z.string(),
   message: z.string(),
   request_id: z.string().nullable().optional(),
-  details: z.record(z.unknown()).nullable().optional(),
+  details: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 export const ApiErrorResponseSchema = z.object({
@@ -91,7 +91,7 @@ export const OrganizationSchema = z.object({
   name: z.string(),
   slug: z.string(),
   description: z.string().nullable(),
-  settings_json: z.record(z.unknown()).default({}),
+  settings_json: z.record(z.string(), z.unknown()).default({}),
   my_role: RoleSchema.nullable().optional(),
   created_at: z.string(),
   updated_at: z.string(),
@@ -120,7 +120,7 @@ export const PdkConfigurationSchema = z.object({
   license_spdx: z.string().nullable(),
   is_private: z.boolean(),
   is_local_only: z.boolean(),
-  config_json: z.record(z.unknown()).default({}),
+  config_json: z.record(z.string(), z.unknown()).default({}),
   created_at: z.string(),
 });
 export type PdkConfiguration = z.infer<typeof PdkConfigurationSchema>;
@@ -134,7 +134,7 @@ export const ProjectSchema = z.object({
   top_module: z.string().nullable(),
   default_pdk_id: z.string().uuid().nullable(),
   visibility: ProjectVisibilitySchema,
-  settings_json: z.record(z.unknown()).default({}),
+  settings_json: z.record(z.string(), z.unknown()).default({}),
   created_by: z.string().uuid(),
   my_role: RoleSchema.nullable().optional(),
   revision_count: z.number().int().nonnegative().optional(),
@@ -166,7 +166,7 @@ export const DesignRevisionSchema = z.object({
   description: z.string().nullable(),
   status: RevisionStatusSchema,
   manifest_hash: z.string().nullable(),
-  manifest_json: z.record(z.unknown()).default({}),
+  manifest_json: z.record(z.string(), z.unknown()).default({}),
   parent_revision_id: z.string().uuid().nullable(),
   created_by: z.string().uuid(),
   sealed_at: z.string().nullable(),
@@ -183,10 +183,10 @@ export const WorkerSchema = z.object({
   worker_type: WorkerTypeSchema,
   status: WorkerStatusSchema,
   version: z.string(),
-  capabilities_json: z.record(z.unknown()).default({}),
-  resources_json: z.record(z.unknown()).default({}),
+  capabilities_json: z.record(z.string(), z.unknown()).default({}),
+  resources_json: z.record(z.string(), z.unknown()).default({}),
   supported_pdks_json: z.array(z.string()).default([]),
-  labels_json: z.record(z.string()).default({}),
+  labels_json: z.record(z.string(), z.string()).default({}),
   last_heartbeat_at: z.string().nullable(),
   registered_at: z.string(),
   updated_at: z.string(),
@@ -209,9 +209,9 @@ export const EdaJobSchema = z.object({
   job_type: JobTypeSchema,
   status: JobStatusSchema,
   idempotency_key: z.string().nullable(),
-  payload_json: z.record(z.unknown()).default({}),
-  config_json: z.record(z.unknown()).default({}),
-  result_json: z.record(z.unknown()).nullable(),
+  payload_json: z.record(z.string(), z.unknown()).default({}),
+  config_json: z.record(z.string(), z.unknown()).default({}),
+  result_json: z.record(z.string(), z.unknown()).nullable(),
   error_code: z.string().nullable(),
   error_message: z.string().nullable(),
   retry_count: z.number().int().nonnegative(),
@@ -234,7 +234,7 @@ export const JobEventSchema = z.object({
   event_type: JobEventTypeSchema,
   level: LogLevelSchema,
   message: z.string(),
-  payload_json: z.record(z.unknown()).default({}),
+  payload_json: z.record(z.string(), z.unknown()).default({}),
   worker_id: z.string().uuid().nullable(),
   created_at: z.string(),
 });
@@ -250,7 +250,7 @@ export const ArtifactSchema = z.object({
   content_type: z.string(),
   size_bytes: z.number().int().nonnegative(),
   sha256_hash: z.string(),
-  metadata_json: z.record(z.unknown()).default({}),
+  metadata_json: z.record(z.string(), z.unknown()).default({}),
   created_at: z.string(),
 });
 export type Artifact = z.infer<typeof ArtifactSchema>;
@@ -265,7 +265,7 @@ export const AuditLogSchema = z.object({
   resource_id: z.string().nullable(),
   status: z.enum(["SUCCESS", "DENIED", "FAILURE"]),
   request_id: z.string().nullable(),
-  details_json: z.record(z.unknown()).default({}),
+  details_json: z.record(z.string(), z.unknown()).default({}),
   created_at: z.string(),
 });
 export type AuditLog = z.infer<typeof AuditLogSchema>;
@@ -287,7 +287,7 @@ export const ReadinessDependencySchema = z.object({
 
 export const ReadinessResponseSchema = z.object({
   status: z.enum(["ready", "not_ready"]),
-  dependencies: z.record(ReadinessDependencySchema),
+  dependencies: z.record(z.string(), ReadinessDependencySchema),
   timestamp: z.string(),
 });
 export type ReadinessResponse = z.infer<typeof ReadinessResponseSchema>;
@@ -296,7 +296,7 @@ export const DashboardSummarySchema = z.object({
   total_projects: z.number().int().nonnegative(),
   total_revisions: z.number().int().nonnegative(),
   total_jobs: z.number().int().nonnegative(),
-  jobs_by_status: z.record(z.number().int().nonnegative()),
+  jobs_by_status: z.record(z.string(), z.number().int().nonnegative()),
   workers_online: z.number().int().nonnegative(),
   workers_total: z.number().int().nonnegative(),
   recent_projects: z.array(ProjectSchema),
@@ -314,7 +314,7 @@ export const WsMessageSchema = z.object({
   sequence_number: z.number().int().optional(),
   level: LogLevelSchema.optional(),
   message: z.string().optional(),
-  payload: z.record(z.unknown()).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
   timestamp: z.string(),
 });
 export type WsMessage = z.infer<typeof WsMessageSchema>;

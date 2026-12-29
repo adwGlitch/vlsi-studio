@@ -112,7 +112,7 @@ export class VlsiApiClient {
 
   private async request<T>(
     path: string,
-    schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+    schema: z.ZodType<T, unknown>,
     init: RequestInit = {},
     allowRefresh = true,
   ): Promise<T> {
