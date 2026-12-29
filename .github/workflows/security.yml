@@ -121,7 +121,7 @@ jobs:
           if failed:
               out = subprocess.run(
                   ["docker", "run", "--rm", "--entrypoint", "python", "vlsi-studio/reference-task:sec", "-c",
-                   "import importlib.metadata as m, pathlib; print('ACTIVE:', m.version('setuptools'), [str(p) for p in pathlib.Path('/usr').rglob('*setuptools*')], [str(p) for p in pathlib.Path('/usr').rglob('*bom*')])"],
+                   "import pathlib; print([str(p) for p in pathlib.Path('/usr').rglob('*setuptools*')], [str(p) for p in pathlib.Path('/usr').rglob('*bom*')])"],
                   capture_output=True, text=True, check=False,
               )
               print(f"::notice title=ref-setuptools-disk::rc={out.returncode} out={out.stdout.strip()} err={out.stderr.strip()}")
