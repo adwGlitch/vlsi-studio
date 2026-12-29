@@ -1,11 +1,13 @@
-# Verified Docker Hub OCI index digest (linux/amd64, linux/arm64/v8) — 2026-12-29
-FROM python:3.11.11-slim@sha256:081075da77b2b55c23c088251026fb69a7b2bf92471e491ff5fd75c192fd38e5
+# Verified Docker Hub OCI index digest (python:3.11-slim) — 2026-12-29
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-RUN groupadd --system --gid 10001 vlsi && \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --system --gid 10001 vlsi && \
     useradd --system --uid 10001 --gid vlsi --home /home/vlsi --create-home vlsi
 
 WORKDIR /app

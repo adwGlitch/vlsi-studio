@@ -24,12 +24,15 @@ jobs:
           for svc in postgres redis api web; do
             echo "Waiting for healthy service: $svc"
             for i in $(seq 1 60); do
-              status="$(docker inspect --format='{{.State.Health.Status}}' "$(docker compose ps -q "$svc")")"
+              cid="$(docker compose ps -q "$svc")"
+              status="$(docker inspect --format='{{.State.Health.Status}}' "$cid" 2>/dev/null || echo missing)"
               if [ "$status" = "healthy" ]; then
                 echo "$svc is healthy"
                 break
               fi
               if [ "$i" -eq 60 ]; then
+                snippet="$(docker compose logs --tail=20 "$svc" 2>&1 | tr '\n' ' ' | cut -c1-500)"
+                echo "::error title=${svc} status=${status}::${snippet}"
                 docker compose ps
                 docker compose logs "$svc"
                 exit 1
