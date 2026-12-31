@@ -476,7 +476,7 @@ def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> tuple[bool, l
         locks = [
             str(tuple(r)) for r in conn.execute(locks_q).all() if not r[4] or r[1] == "relation"
         ]
-    return False, rows + ["LOCKS:"] + locks[:15]
+    return False, [*rows, "LOCKS:", *locks[:15]]
 
 
 @pytest.mark.postgres
