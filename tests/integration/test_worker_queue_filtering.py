@@ -129,6 +129,32 @@ def _assert_all_queued_unowned(db: Session, job_ids: list[uuid.UUID]) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("worker_type", [WorkerType.CLOUD, WorkerType.SELF_HOSTED])
+def test_empty_queue_returns_none_for_all_worker_types(
+    isolated_env: dict[str, object],
+    worker_type: WorkerType,
+) -> None:
+    db = get_session_factory()()
+    try:
+        org_id: uuid.UUID | None = None
+        if worker_type == WorkerType.SELF_HOSTED:
+            _, org, _, _ = _seed_org_context(db, "empty-queue")
+            org_id = org.id
+        worker = _create_worker(
+            db,
+            worker_type=worker_type,
+            organization_id=org_id,
+            name=f"empty-{worker_type.value.lower()}",
+        )
+        db.commit()
+
+        assert db.execute(select(EdaJob)).scalars().all() == []
+        assert claim_next_job(db, worker) is None
+    finally:
+        db.close()
+
+
+@pytest.mark.integration
 def test_self_hosted_worker_not_starved_by_25_older_cloud_jobs(
     isolated_env: dict[str, object],
 ) -> None:

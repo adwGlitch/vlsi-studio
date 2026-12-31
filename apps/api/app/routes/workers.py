@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from app.errors import AppError
 from app.models import (
     DesignRevision,
     EdaJob,
+    JobStatus,
     OrganizationMember,
     Role,
     SourceFile,
@@ -43,8 +44,10 @@ from app.schemas.contracts import (
 from app.security.passwords import generate_opaque_token, hash_token
 from app.security.rbac import require_org_role
 from app.services.audit import record_audit_log
+from app.services.celery_app import enqueue_reference_job
 from app.services.event_bus import emit_worker_ws_event
 from app.services.job_service import (
+    _lock_job,
     append_job_event,
     claim_next_job,
     recover_stale_jobs_and_workers,
@@ -219,11 +222,13 @@ def worker_claim_job(
     )
 
 
-def _assert_worker_owns_job(db: Session, worker: Worker, job_id: uuid.UUID) -> EdaJob:
-    job = db.get(EdaJob, job_id)
+def _assert_worker_owns_job(
+    db: Session, worker_id: uuid.UUID, job_id: uuid.UUID, *, lock: bool = False
+) -> EdaJob:
+    job = _lock_job(db, job_id) if lock else db.get(EdaJob, job_id)
     if job is None:
         raise AppError(404, "JOB_NOT_FOUND", "Job not found")
-    if job.worker_id != worker.id:
+    if job.worker_id != worker_id:
         raise AppError(403, "FORBIDDEN", "Worker is not assigned to this job")
     return job
 
@@ -235,7 +240,7 @@ def worker_download_job_file(
     worker: Worker = Depends(get_authenticated_worker),
     db: Session = Depends(get_db),
 ) -> Response:
-    job = _assert_worker_owns_job(db, worker, job_id)
+    job = _assert_worker_owns_job(db, worker.id, job_id)
     sf = db.get(SourceFile, file_id)
     if sf is None or sf.revision_id != job.revision_id:
         raise AppError(404, "FILE_NOT_FOUND", "File does not belong to this job's revision")
@@ -256,7 +261,8 @@ def worker_post_event(
     worker: Worker = Depends(get_authenticated_worker),
     db: Session = Depends(get_db),
 ) -> JobEventResponse:
-    job = _assert_worker_owns_job(db, worker, job_id)
+    worker_id = worker.id
+    job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
     if job.status in TERMINAL_JOB_STATUSES:
         raise AppError(409, "JOB_TERMINAL", "Cannot append events to a completed job")
     ev = append_job_event(
@@ -266,11 +272,16 @@ def worker_post_event(
         level=body.level,
         message=body.message,
         payload=body.payload_json,
-        worker_id=worker.id,
+        worker_id=worker_id,
     )
     db.commit()
     db.refresh(ev)
     return JobEventResponse.model_validate(ev)
+
+
+_WORKER_ALLOWED_TARGET_STATUSES = frozenset(
+    {JobStatus.RUNNING, JobStatus.SUCCESS, JobStatus.FAILED}
+)
 
 
 @router.post("/jobs/{job_id}/status", response_model=JobResponse)
@@ -280,12 +291,21 @@ def worker_update_job_status(
     worker: Worker = Depends(get_authenticated_worker),
     db: Session = Depends(get_db),
 ) -> JobResponse:
-    job = _assert_worker_owns_job(db, worker, job_id)
+    if body.status not in _WORKER_ALLOWED_TARGET_STATUSES:
+        raise AppError(
+            403,
+            "FORBIDDEN_WORKER_STATUS",
+            f"Workers may only report RUNNING, SUCCESS, or FAILED (got {body.status.value})",
+        )
+    worker_id = worker.id
+    job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
+    if job.status in TERMINAL_JOB_STATUSES:
+        raise AppError(409, "JOB_TERMINAL", "Cannot update status of a completed job")
     transition_job_status(
         db,
         job,
         target_status=body.status,
-        worker_id=worker.id,
+        worker_id=worker_id,
         result_json=body.result_json,
         error_code=body.error_code,
         error_message=body.error_message,
@@ -308,9 +328,14 @@ async def worker_upload_artifact(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ArtifactResponse:
-    job = _assert_worker_owns_job(db, worker, job_id)
+    worker_id = worker.id
+    job = _assert_worker_owns_job(db, worker_id, job_id)
     if job.status in TERMINAL_JOB_STATUSES:
         raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
+    # Close read snapshot before streaming bytes so concurrent cancellations/reassignments
+    # are visible on SQLite and no idle-in-transaction lock stays open on PostgreSQL.
+    db.rollback()
+
     chunks: list[bytes] = []
     total = 0
     while chunk := await file.read(65536):
@@ -318,6 +343,11 @@ async def worker_upload_artifact(
         if total > settings.max_upload_bytes:
             raise AppError(413, "ARTIFACT_TOO_LARGE", "Artifact exceeds size limit")
         chunks.append(chunk)
+
+    job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
+    if job.status in TERMINAL_JOB_STATUSES:
+        raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
+
     artifact = store_job_artifact(
         db,
         job=job,
@@ -326,25 +356,81 @@ async def worker_upload_artifact(
         content_type=file.content_type or "application/json",
         artifact_type=artifact_type[:64],
     )
-    db.commit()
+    storage_key = artifact.storage_key
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        get_storage().delete_object_checked(storage_key)
+        raise
     db.refresh(artifact)
     return ArtifactResponse.model_validate(artifact)
 
 
 @router.post("/recover", dependencies=[Depends(require_csrf_header)])
 def trigger_recovery(
+    request: Request,
+    organization_id: uuid.UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, int]:
-    # Require user to be ADMIN/OWNER of at least one org
-    is_admin = db.execute(
-        select(OrganizationMember.id).where(
-            OrganizationMember.user_id == current_user.id,
-            OrganizationMember.role.in_((Role.OWNER, Role.ADMIN)),
+    admin_org_ids = sorted(
+        set(
+            db.execute(
+                select(OrganizationMember.organization_id).where(
+                    OrganizationMember.user_id == current_user.id,
+                    OrganizationMember.role.in_((Role.OWNER, Role.ADMIN)),
+                )
+            )
+            .scalars()
+            .all()
         )
-    ).first()
-    if is_admin is None:
+    )
+    if not admin_org_ids:
         raise AppError(403, "FORBIDDEN", "Admin permission required to trigger recovery")
-    summary = recover_stale_jobs_and_workers(db)
+    if organization_id is not None:
+        if organization_id not in admin_org_ids:
+            raise AppError(
+                403,
+                "FORBIDDEN",
+                "Admin permission required for the requested organization",
+            )
+        scoped_org_ids = [organization_id]
+    else:
+        scoped_org_ids = admin_org_ids
+
+    requeued_ids: list[uuid.UUID] = []
+    summary = recover_stale_jobs_and_workers(
+        db,
+        organization_ids=scoped_org_ids,
+        include_global_workers=False,
+        requeued_job_ids=requeued_ids,
+    )
+    for oid in scoped_org_ids:
+        record_audit_log(
+            db,
+            action="worker.recover",
+            resource_type="worker_recovery",
+            organization_id=oid,
+            actor_user_id=current_user.id,
+            request=request,
+            details={"organization_ids": [str(o) for o in scoped_org_ids], **summary},
+        )
     db.commit()
+    if requeued_ids:
+        rows = db.execute(
+            select(EdaJob.id, EdaJob.status, EdaJob.payload_json).where(EdaJob.id.in_(requeued_ids))
+        ).all()
+        row_by_id = {row.id: row for row in rows}
+        for jid in requeued_ids:
+            row = row_by_id.get(jid)
+            if row is None or row.status != JobStatus.QUEUED:
+                continue
+            desired_type = (
+                row.payload_json.get("target_worker_type")
+                if isinstance(row.payload_json, dict)
+                else None
+            )
+            if desired_type is None or desired_type == "" or desired_type == "CLOUD":
+                enqueue_reference_job(jid)
     return summary

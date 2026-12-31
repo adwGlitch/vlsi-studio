@@ -10,6 +10,9 @@ jobs:
   compose-and-docker:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      VLSI_RECOVERY_INTERVAL_SECONDS: "10"
+      VLSI_RECOVERY_LOCK_TTL_SECONDS: "25"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate docker-compose.yml
@@ -18,7 +21,7 @@ jobs:
         run: |
           docker build -f workers/reference-worker/Dockerfile -t vlsi-studio/reference-task:ci .
           docker build -f workers/self-hosted-agent/Dockerfile -t vlsi-studio/self-hosted-agent:ci .
-      - name: Start full Docker Compose stack (PG 16, Redis 7, MinIO, API, Celery worker, Web)
+      - name: Start full Docker Compose stack (PG 16, Redis 7, MinIO, API, Celery worker, Celery beat, Web)
         run: |
           if ! docker compose up -d --build --wait --wait-timeout 180; then
             echo "::error title=compose up failed::$(docker compose ps -a --format '{{.Service}}={{.State}}({{.Status}})' | tr '\n' ' ')"
@@ -26,12 +29,15 @@ jobs:
             echo "::error title=api-ready::${ready}"
             apilog="$(docker compose logs --tail=12 api 2>&1 | tr '\n' ' ' | cut -c1-500)"
             echo "::error title=api-tail::${apilog}"
+            beatlog="$(docker compose logs --tail=12 celery-beat 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            echo "::error title=celery-beat-tail::${beatlog}"
             apihealth="$(docker inspect --format='{{range .State.Health.Log}}[{{.ExitCode}}]{{.Output}}{{end}}' "$(docker compose ps -a -q api)" 2>&1 | tr '\n' ' ' | cut -c1-450)"
             echo "::error title=api-health-log::${apihealth}"
             docker compose ps -a
             exit 1
           fi
           test "$(docker inspect --format='{{.State.ExitCode}}' "$(docker compose ps -a -q minio-init)")" = "0"
+          test "$(docker inspect --format='{{.State.Health.Status}}' "$(docker compose ps -a -q celery-beat)")" = "healthy"
           docker compose exec -T redis sh -c 'REDISCLI_AUTH="" redis-cli --no-auth-warning ping 2>&1 | grep -q NOAUTH'
           echo "Verified Redis rejects unauthenticated connections with NOAUTH"
           curl -sf http://127.0.0.1:8000/api/v1/health/ready | python3 -c '
@@ -41,6 +47,14 @@ jobs:
           for dep in ("database", "storage", "redis"):
               assert data["dependencies"][dep]["status"] == "ok", data
           print("Compose API readiness verified:", data)
+          '
+          curl -sf http://127.0.0.1:8000/api/v1/health/recovery | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["scheduler"] == "celery_beat", data
+          assert data["interval_seconds"] == 10, data
+          assert data["status"] in ("ok", "unknown"), data
+          print("Compose recovery health endpoint verified:", data)
           '
           docker compose ps
       - name: Verify live Redis + Celery + PostgreSQL + MinIO job pipeline
@@ -139,6 +153,233 @@ jobs:
           then
             cw="$(docker compose logs --tail=15 cloud-worker 2>&1 | tr '\n' ' ' | cut -c1-500)"
             ap="$(docker compose logs --tail=15 api 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            echo "::error title=cloud-worker-tail::${cw}"
+            echo "::error title=api-tail::${ap}"
+            exit 1
+          fi
+      - name: Verify live MinIO project-deletion storage cleanup
+        run: |
+          if ! python3 - <<'PY'
+          import http.cookiejar, json, subprocess, traceback, urllib.request, uuid
+
+          BASE = "http://localhost:8000/api/v1"
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+          def req(method, path, data=None, headers=None):
+              hdrs = {"X-Requested-With": "VLSI-Studio", **(headers or {})}
+              body = None
+              if data is not None and isinstance(data, (dict, list)):
+                  body = json.dumps(data).encode("utf-8")
+                  hdrs.setdefault("Content-Type", "application/json")
+              elif isinstance(data, (bytes, bytearray)):
+                  body = data
+              r = urllib.request.Request(f"{BASE}{path}", data=body, headers=hdrs, method=method)
+              with opener.open(r, timeout=15) as resp:
+                  return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+          def api_exec(code, *args):
+              out = subprocess.check_output(
+                  ["docker", "compose", "exec", "-T", "api", "python", "-c", code, *args],
+                  text=True,
+              )
+              return out.strip().splitlines()[-1]
+
+          try:
+              st, _, _ = req("POST", "/auth/register", {
+                  "email": f"ci-cleanup-{uuid.uuid4().hex[:8]}@example.com",
+                  "password": "CiTestPassword!2026",
+                  "full_name": "CI Cleanup User",
+              })
+              assert st == 201, st
+              _, _, orgs_raw = req("GET", "/organizations")
+              org_id = json.loads(orgs_raw)["items"][0]["id"]
+              _, _, proj_raw = req("POST", "/projects", {"organization_id": org_id, "name": "CI Cleanup Project"})
+              project_id = json.loads(proj_raw)["id"]
+              _, _, rev_raw = req("POST", f"/projects/{project_id}/revisions", {"label": "open-rev-1"})
+              revision_id = json.loads(rev_raw)["id"]
+
+              boundary = f"----vlsi-clean-{uuid.uuid4().hex}"
+              rtl = b"module cleanup_top(input wire a, output wire y); assign y = a; endmodule\n"
+              parts = [
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="relative_path"\r\n\r\nrtl/cleanup.v\r\n'.encode(),
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="cleanup.v"\r\nContent-Type: text/plain\r\n\r\n'.encode()
+                  + rtl + b"\r\n",
+                  f"--{boundary}--\r\n".encode(),
+              ]
+              st, _, _ = req(
+                  "POST",
+                  f"/revisions/{revision_id}/files",
+                  data=b"".join(parts),
+                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              )
+              assert st == 201, st
+
+              storage_key = api_exec(
+                  "import sys, uuid; from sqlalchemy import select; "
+                  "from app.database import get_session_factory; "
+                  "from app.models import SourceFile; "
+                  "from app.services.storage import get_storage; "
+                  "db = get_session_factory()(); "
+                  "sf = db.execute(select(SourceFile).where(SourceFile.revision_id == uuid.UUID(sys.argv[1]))).scalar_one(); "
+                  "st = get_storage(); "
+                  "st._client.head_object(Bucket=st.bucket, Key=sf.storage_key); "
+                  "print(sf.storage_key)",
+                  revision_id,
+              )
+              assert storage_key, "Expected storage_key in Postgres and MinIO"
+
+              st, _, _ = req("DELETE", f"/projects/{project_id}")
+              assert st == 204, st
+
+              status = api_exec(
+                  "import sys; from botocore.exceptions import ClientError; "
+                  "from app.services.storage import get_storage; "
+                  "st = get_storage(); "
+                  "key = sys.argv[1]; "
+                  "try:\n"
+                  "    st._client.head_object(Bucket=st.bucket, Key=key)\n"
+                  "    print('STILL_EXISTS')\n"
+                  "except ClientError as exc:\n"
+                  "    code = str(exc.response.get('Error', {}).get('Code', ''))\n"
+                  "    assert code in ('404', 'NoSuchKey', 'NotFound'), code\n"
+                  "    print('DELETED:' + code)",
+                  storage_key,
+              )
+              assert status.startswith("DELETED:"), f"MinIO object was not deleted: {status}"
+              print(f"Live MinIO project deletion cleanup PASSED (key={storage_key}, status={status})")
+          except Exception:
+              msg = " ".join(traceback.format_exc().splitlines()[-4:])[:500]
+              print(f"::error title=minio-cleanup-error::{msg}")
+              raise
+          PY
+          then
+            ap="$(docker compose logs --tail=15 api 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            echo "::error title=api-tail::${ap}"
+            exit 1
+          fi
+      - name: Verify live automatic stale-job recovery via celery-beat + cloud-worker
+        run: |
+          if ! python3 - <<'PY'
+          import hashlib, http.cookiejar, json, subprocess, time, traceback, urllib.request, uuid
+
+          BASE = "http://localhost:8000/api/v1"
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+          def req(method, path, data=None, headers=None):
+              hdrs = {"X-Requested-With": "VLSI-Studio", **(headers or {})}
+              body = None
+              if data is not None and isinstance(data, (dict, list)):
+                  body = json.dumps(data).encode("utf-8")
+                  hdrs.setdefault("Content-Type", "application/json")
+              elif isinstance(data, (bytes, bytearray)):
+                  body = data
+              r = urllib.request.Request(f"{BASE}{path}", data=body, headers=hdrs, method=method)
+              with opener.open(r, timeout=15) as resp:
+                  return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+          def api_exec(code, *args):
+              out = subprocess.check_output(
+                  ["docker", "compose", "exec", "-T", "api", "python", "-c", code, *args],
+                  text=True,
+              )
+              return out.strip().splitlines()[-1]
+
+          try:
+              st, _, _ = req("POST", "/auth/register", {
+                  "email": f"ci-autorecover-{uuid.uuid4().hex[:8]}@example.com",
+                  "password": "CiTestPassword!2026",
+                  "full_name": "CI Recovery User",
+              })
+              assert st == 201, st
+              _, _, orgs_raw = req("GET", "/organizations")
+              org_id = json.loads(orgs_raw)["items"][0]["id"]
+              _, _, proj_raw = req("POST", "/projects", {"organization_id": org_id, "name": "CI Auto-Recovery Project"})
+              project_id = json.loads(proj_raw)["id"]
+              _, _, rev_raw = req("POST", f"/projects/{project_id}/revisions", {"label": "rec-rev-1"})
+              revision_id = json.loads(rev_raw)["id"]
+
+              boundary = f"----vlsi-rec-{uuid.uuid4().hex}"
+              rtl = b"module recover_top(input wire clk, output wire q); assign q = clk; endmodule\n"
+              parts = [
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="relative_path"\r\n\r\nrtl/recover.v\r\n'.encode(),
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="recover.v"\r\nContent-Type: text/plain\r\n\r\n'.encode()
+                  + rtl + b"\r\n",
+                  f"--{boundary}--\r\n".encode(),
+              ]
+              st, _, _ = req(
+                  "POST",
+                  f"/revisions/{revision_id}/files",
+                  data=b"".join(parts),
+                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              )
+              assert st == 201, st
+              _, _, sealed_raw = req("POST", f"/revisions/{revision_id}/seal")
+              assert json.loads(sealed_raw)["status"] == "SEALED"
+
+              stale_job_id = api_exec(
+                  "import sys, uuid; from datetime import timedelta; "
+                  "from app.database import get_session_factory, utcnow; "
+                  "from app.models import DesignRevision, EdaJob, JobStatus, JobType, Project; "
+                  "db = get_session_factory()(); "
+                  "rev = db.get(DesignRevision, uuid.UUID(sys.argv[1])); "
+                  "proj = db.get(Project, rev.project_id); "
+                  "now = utcnow(); "
+                  "job = EdaJob("
+                  "organization_id=proj.organization_id, project_id=proj.id, revision_id=rev.id, "
+                  "submitted_by=rev.created_by, worker_id=None, job_type=JobType.REFERENCE, "
+                  "status=JobStatus.RUNNING, "
+                  "payload_json={'revision_label': rev.label, 'manifest_hash': rev.manifest_hash, 'target_worker_type': None}, "
+                  "config_json={'task_name': 'manifest_digest'}, "
+                  "retry_count=0, max_retries=2, timeout_seconds=300, "
+                  "queued_at=now - timedelta(seconds=25), "
+                  "claimed_at=now - timedelta(seconds=20), "
+                  "started_at=now - timedelta(seconds=20), "
+                  "lease_expires_at=now - timedelta(seconds=10)); "
+                  "db.add(job); db.commit(); print(job.id)",
+                  revision_id,
+              )
+
+              # Wait for celery-beat + cloud-worker to recover, re-enqueue, and execute without calling /workers/recover
+              deadline = time.time() + 75
+              job = {}
+              while time.time() < deadline:
+                  _, _, jraw = req("GET", f"/jobs/{stale_job_id}")
+                  job = json.loads(jraw)
+                  if job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
+                      break
+                  time.sleep(1)
+              assert job.get("status") == "SUCCESS", f"Auto-recovery did not complete job: {job}"
+              assert job.get("retry_count") == 1, f"Expected retry_count=1, got: {job}"
+
+              _, _, arts_raw = req("GET", f"/jobs/{stale_job_id}/artifacts")
+              arts = json.loads(arts_raw)
+              assert len(arts) == 1, arts
+              art = arts[0]
+              _, dl_hdrs, dl_bytes = req("GET", f"/artifacts/{art['id']}/download")
+              dl_sha = hashlib.sha256(dl_bytes).hexdigest()
+              assert dl_sha == art["sha256_hash"], (dl_sha, art["sha256_hash"])
+              assert dl_hdrs.get("x-content-sha256") == art["sha256_hash"], dl_hdrs
+
+              _, _, rec_health_raw = req("GET", "/health/recovery")
+              rec_health = json.loads(rec_health_raw)
+              assert rec_health["status"] == "ok", rec_health
+              assert rec_health["last_run_at"], rec_health
+
+              _, _, metrics_raw = req("GET", "/metrics")
+              assert b"vlsi_recovery_last_run_timestamp_seconds" in metrics_raw, metrics_raw.decode()
+              print(f"Live automatic stale-job recovery PASSED (job={stale_job_id}, sha256={dl_sha}, health={rec_health})")
+          except Exception:
+              msg = " ".join(traceback.format_exc().splitlines()[-4:])[:500]
+              print(f"::error title=auto-recovery-error::{msg}")
+              raise
+          PY
+          then
+            bt="$(docker compose logs --tail=20 celery-beat 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            cw="$(docker compose logs --tail=20 cloud-worker 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            ap="$(docker compose logs --tail=15 api 2>&1 | tr '\n' ' ' | cut -c1-500)"
+            echo "::error title=celery-beat-tail::${bt}"
             echo "::error title=cloud-worker-tail::${cw}"
             echo "::error title=api-tail::${ap}"
             exit 1

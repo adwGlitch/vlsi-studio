@@ -23,8 +23,9 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import Base, build_engine, get_session_factory, reset_db_state
 from app.main import create_app
-from app.models import DesignRevision, RevisionStatus, SourceFile
+from app.models import AuditLog, DesignRevision, RevisionStatus, SourceFile
 from app.routes import files as files_route
+from app.routes import projects as projects_route
 from app.routes import revisions as revisions_route
 from app.services.storage import (
     LocalStorageBackend,
@@ -64,6 +65,15 @@ class TrackingStorageBackend(StorageBackend):
         self._inner.delete_object(key)
         with self._lock:
             self._deleted_keys.append(key)
+
+    def delete_object_checked(self, key: str) -> bool:
+        if self.fail_delete:
+            return False
+        deleted = self._inner.delete_object_checked(key)
+        if deleted:
+            with self._lock:
+                self._deleted_keys.append(key)
+        return deleted
 
     def healthcheck(self) -> tuple[bool, str]:
         return self._inner.healthcheck()
@@ -642,3 +652,170 @@ def test_pg_concurrent_distinct_uploads_and_seal_invariant(pg_env: dict[str, Any
                 assert error_code in ("REVISION_IMMUTABLE", "DUPLICATE_FILE_PATH")
 
         _assert_manifest_matches_db(rev_id, storage)
+
+
+def _wait_for_pg_relation_lock_waiter(
+    engine: Any, relation_name: str, timeout: float = 3.0
+) -> tuple[bool, list[str]]:
+    """Wait until a PostgreSQL backend blocks on a row lock on the given table."""
+    deadline = time.monotonic() + timeout
+    query = text(
+        "SELECT count(*) "
+        "FROM pg_locks waiter "
+        "JOIN pg_locks rel_lock ON rel_lock.pid = waiter.pid "
+        "WHERE waiter.granted = false "
+        "AND waiter.locktype IN ('transactionid', 'tuple') "
+        "AND rel_lock.locktype = 'relation' "
+        "AND rel_lock.relation = CAST(:rel AS regclass) "
+        "AND rel_lock.mode = 'RowShareLock' "
+        "AND rel_lock.granted = true "
+        "AND coalesce(array_length(pg_blocking_pids(waiter.pid), 1), 0) > 0"
+    )
+    snap_q = text(
+        "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), "
+        "left(query, 160) FROM pg_stat_activity WHERE datname = current_database()"
+    )
+    with engine.connect() as conn:
+        while time.monotonic() < deadline:
+            if (conn.execute(query, {"rel": relation_name}).scalar_one() or 0) > 0:
+                return True, []
+            time.sleep(0.05)
+        rows = [str(tuple(r)) for r in conn.execute(snap_q).all()]
+    return False, rows
+
+
+@pytest.mark.postgres
+def test_pg_upload_vs_delete_project_delete_wins_no_deadlock(
+    pg_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = pg_env["app"]
+    engine = pg_env["engine"]
+    storage: TrackingStorageBackend = pg_env["storage"]
+
+    with TestClient(app) as client:
+        _, project_id, rev_id = _create_project_and_revision(client)
+        delete_locked = threading.Event()
+        release_delete = threading.Event()
+        upload_put_done = threading.Event()
+
+        orig_audit = projects_route.record_audit_log
+
+        def paused_project_audit(db: Session, **kwargs: Any) -> Any:
+            if kwargs.get("action") == "project.delete":
+                delete_locked.set()
+                assert release_delete.wait(timeout=10)
+            return orig_audit(db, **kwargs)
+
+        def mark_put(_key: str) -> None:
+            upload_put_done.set()
+
+        monkeypatch.setattr(projects_route, "record_audit_log", paused_project_audit)
+        storage.on_put_bytes = mark_put
+
+        def run_delete() -> Any:
+            with _clone_client(app, client) as c:
+                return c.delete(f"/api/v1/projects/{project_id}", headers=CSRF_HEADERS)
+
+        def run_upload() -> Any:
+            with _clone_client(app, client) as c:
+                return _upload(c, rev_id, "rtl/raced_delete.sv", b"module raced; endmodule\n")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            delete_future = pool.submit(run_delete)
+            try:
+                assert delete_locked.wait(timeout=5)
+                upload_future = pool.submit(run_upload)
+                assert upload_put_done.wait(timeout=5)
+
+                ok, snap = _wait_for_pg_relation_lock_waiter(engine, "projects", timeout=3.0)
+                assert ok, f"upload_done={upload_future.done()} pg={snap}"
+                assert not upload_future.done()
+            finally:
+                release_delete.set()
+            delete_res = delete_future.result(timeout=10)
+            upload_res = upload_future.result(timeout=10)
+
+        assert delete_res.status_code == 204, delete_res.text
+        assert upload_res.status_code == 404, upload_res.text
+        assert upload_res.json()["error"]["code"] == "PROJECT_NOT_FOUND"
+        assert storage.live_keys == set()
+        assert storage.disk_file_count() == 0
+
+        db = get_session_factory()()
+        try:
+            pid = uuid.UUID(project_id)
+            assert db.execute(select(SourceFile).where(SourceFile.project_id == pid)).all() == []
+        finally:
+            db.close()
+
+
+@pytest.mark.postgres
+def test_pg_upload_vs_delete_project_upload_wins_cleans_blob(
+    pg_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = pg_env["app"]
+    engine = pg_env["engine"]
+    storage: TrackingStorageBackend = pg_env["storage"]
+
+    with TestClient(app) as client:
+        _, project_id, rev_id = _create_project_and_revision(client)
+        upload_locked = threading.Event()
+        release_upload = threading.Event()
+
+        orig_audit = files_route.record_audit_log
+
+        def paused_upload_audit(db: Session, **kwargs: Any) -> Any:
+            if kwargs.get("action") == "file.upload":
+                upload_locked.set()
+                assert release_upload.wait(timeout=10)
+            return orig_audit(db, **kwargs)
+
+        monkeypatch.setattr(files_route, "record_audit_log", paused_upload_audit)
+
+        def run_upload() -> Any:
+            with _clone_client(app, client) as c:
+                return _upload(c, rev_id, "rtl/before_delete.sv", b"module bd; endmodule\n")
+
+        def run_delete() -> Any:
+            with _clone_client(app, client) as c:
+                return c.delete(f"/api/v1/projects/{project_id}", headers=CSRF_HEADERS)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            upload_future = pool.submit(run_upload)
+            try:
+                assert upload_locked.wait(timeout=5)
+                delete_future = pool.submit(run_delete)
+
+                ok, snap = _wait_for_pg_relation_lock_waiter(engine, "projects", timeout=3.0)
+                assert ok, f"delete_done={delete_future.done()} pg={snap}"
+                assert not delete_future.done()
+            finally:
+                release_upload.set()
+            upload_res = upload_future.result(timeout=10)
+            delete_res = delete_future.result(timeout=10)
+
+        assert upload_res.status_code == 201, upload_res.text
+        assert delete_res.status_code == 204, delete_res.text
+        assert len(storage.put_keys) == 1
+        assert storage.deleted_keys == storage.put_keys
+        assert storage.live_keys == set()
+        assert storage.disk_file_count() == 0
+
+        db = get_session_factory()()
+        try:
+            pid = uuid.UUID(project_id)
+            assert db.execute(select(SourceFile).where(SourceFile.project_id == pid)).all() == []
+            completed = (
+                db.execute(
+                    select(AuditLog).where(
+                        AuditLog.action == "project.storage_cleanup_completed",
+                        AuditLog.resource_id == project_id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(completed) == 1
+            assert completed[0].details_json["deleted_count"] == 1
+        finally:
+            db.close()

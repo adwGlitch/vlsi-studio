@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 
@@ -13,13 +14,16 @@ from app.database import get_db
 from app.dependencies import get_current_user, require_csrf_header
 from app.errors import AppError
 from app.models import (
+    Artifact,
     DesignRevision,
     EdaJob,
     OrganizationMember,
     PdkConfiguration,
     Project,
     ProjectMember,
+    RevisionStatus,
     Role,
+    SourceFile,
     User,
 )
 from app.schemas.contracts import (
@@ -30,7 +34,14 @@ from app.schemas.contracts import (
 )
 from app.security.rbac import get_project_role, require_org_role, require_project_role
 from app.services.audit import record_audit_log
+from app.services.storage import get_storage
+from app.services.storage_cleanup import (
+    CLEANUP_PENDING_ACTION,
+    delete_storage_keys,
+    record_cleanup_result,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/projects", tags=["projects"])
 
 
@@ -237,8 +248,6 @@ def delete_project(
     require_project_role(db, project, current_user.id, Role.ADMIN)
 
     # Return explicit 409 instead of PostgreSQL trigger/FK 500 on immutable revisions or job history
-    from app.models import RevisionStatus
-
     sealed_count = db.execute(
         select(func.count(DesignRevision.id)).where(
             DesignRevision.project_id == project.id,
@@ -249,6 +258,7 @@ def delete_project(
         select(func.count(EdaJob.id)).where(EdaJob.project_id == project.id)
     ).scalar_one()
     if sealed_count > 0 or job_count > 0:
+        db.rollback()
         raise AppError(
             409,
             "PROJECT_HAS_IMMUTABLE_HISTORY",
@@ -257,15 +267,71 @@ def delete_project(
         )
 
     org_id = project.organization_id
-    db.delete(project)
+    actor_user_id = current_user.id
+    # Collect all referenced storage keys while holding Project FOR UPDATE
+    source_keys = (
+        db.execute(select(SourceFile.storage_key).where(SourceFile.project_id == project.id))
+        .scalars()
+        .all()
+    )
+    artifact_keys = (
+        db.execute(select(Artifact.storage_key).where(Artifact.project_id == project.id))
+        .scalars()
+        .all()
+    )
+    expected_prefix = f"orgs/{org_id}/projects/{project.id}/"
+    storage_keys = [
+        k for k in dict.fromkeys([*source_keys, *artifact_keys]) if k.startswith(expected_prefix)
+    ]
+    cleanup_id = str(uuid.uuid4())
+
     record_audit_log(
         db,
         action="project.delete",
         resource_type="project",
         resource_id=project_id,
         organization_id=org_id,
-        actor_user_id=current_user.id,
+        actor_user_id=actor_user_id,
         request=request,
+        details={"storage_object_count": len(storage_keys), "cleanup_id": cleanup_id},
     )
+    if storage_keys:
+        record_audit_log(
+            db,
+            action=CLEANUP_PENDING_ACTION,
+            resource_type="project",
+            resource_id=project_id,
+            organization_id=org_id,
+            actor_user_id=actor_user_id,
+            request=request,
+            details={"cleanup_id": cleanup_id, "pending_keys": storage_keys},
+        )
+
+    db.delete(project)
     db.commit()
+
+    # Delete storage blobs strictly AFTER DB commit; failures remain durable for replay
+    if storage_keys:
+        deleted_keys, failed_keys = delete_storage_keys(get_storage(), storage_keys)
+        try:
+            record_cleanup_result(
+                db,
+                project_id=project_id,
+                organization_id=org_id,
+                cleanup_id=cleanup_id,
+                deleted_keys=deleted_keys,
+                failed_keys=failed_keys,
+                actor_user_id=actor_user_id,
+            )
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning(
+                "Failed to persist project storage cleanup audit result "
+                "project_id=%s cleanup_id=%s (%s)",
+                project_id,
+                cleanup_id,
+                type(exc).__name__,
+            )
+
     return Response(status_code=status.HTTP_204_NO_CONTENT)
