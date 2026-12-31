@@ -2,27 +2,59 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.database import get_db
 from app.dependencies import get_current_user, require_csrf_header
 from app.errors import AppError
+from app.logging import log_event
 from app.models import DesignRevision, Project, RevisionStatus, Role, SourceFile, User
 from app.schemas.contracts import PaginatedResponse, SourceFileResponse
 from app.security.rbac import require_project_role
 from app.services.audit import record_audit_log
 from app.services.storage import (
+    StorageBackend,
     build_source_storage_key,
     get_storage,
     validate_and_normalize_relative_path,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["files"])
+
+
+def _is_duplicate_source_file_error(exc: IntegrityError) -> bool:
+    """Return True only for violations of uq_source_file_rev_path."""
+    orig = exc.orig
+    pgcode = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if pgcode == "23505":
+        return constraint == "uq_source_file_rev_path" or "uq_source_file_rev_path" in str(orig)
+    text = str(orig)
+    return "UNIQUE constraint failed: source_files.revision_id, source_files.relative_path" in text
+
+
+def _safe_delete_object(storage: StorageBackend, key: str) -> None:
+    """Best-effort cleanup of an orphaned blob without masking the triggering error."""
+    try:
+        storage.delete_object(key)
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            "Failed to clean up orphaned storage object",
+            storage_key=key,
+            error_type=type(exc).__name__,
+        )
+
 
 ALLOWED_FILE_KINDS = frozenset(
     {"rtl", "testbench", "constraint", "config", "netlist", "script", "doc", "other"}
@@ -79,7 +111,7 @@ async def upload_revision_file(
     normalized_path = validate_and_normalize_relative_path(raw_name)
 
     existing = db.execute(
-        select(SourceFile).where(
+        select(SourceFile.id).where(
             SourceFile.revision_id == rev.id,
             SourceFile.relative_path == normalized_path,
         )
@@ -90,6 +122,14 @@ async def upload_revision_file(
             "DUPLICATE_FILE_PATH",
             f"File '{normalized_path}' already exists in this revision",
         )
+
+    # Capture scalar identifiers and end the read-only transaction before slow
+    # file/storage I/O so no idle-in-transaction snapshot remains open.
+    rev_id = rev.id
+    project_id = project.id
+    org_id = project.organization_id
+    user_id = current_user.id
+    db.rollback()
 
     # Read bounded bytes (max_upload_bytes + 1 to detect overflow safely)
     max_bytes = settings.max_upload_bytes
@@ -116,38 +156,104 @@ async def upload_revision_file(
 
     content_type = (file.content_type or "text/plain")[:128]
     file_id = uuid.uuid4()
-    storage_key = build_source_storage_key(project.organization_id, project.id, rev.id, file_id)
-    stored = get_storage().put_bytes(storage_key, data, content_type)
+    storage_key = build_source_storage_key(org_id, project_id, rev_id, file_id)
+    storage = get_storage()
+    stored = storage.put_bytes(storage_key, data, content_type)
 
-    sf = SourceFile(
-        id=file_id,
-        revision_id=rev.id,
-        project_id=project.id,
-        relative_path=normalized_path,
-        file_kind=kind,
-        content_type=content_type,
-        size_bytes=stored.size_bytes,
-        sha256_hash=stored.sha256_hash,
-        storage_bucket=stored.bucket,
-        storage_key=stored.key,
-        uploaded_by=current_user.id,
-    )
-    db.add(sf)
-    record_audit_log(
-        db,
-        action="file.upload",
-        resource_type="source_file",
-        resource_id=sf.id,
-        organization_id=project.organization_id,
-        actor_user_id=current_user.id,
-        request=request,
-        details={
-            "relative_path": normalized_path,
-            "size_bytes": stored.size_bytes,
-            "sha256": stored.sha256_hash,
-        },
-    )
-    db.commit()
+    # Critical section: lock parent project FOR SHARE then design_revisions FOR UPDATE
+    # (consistent parent->child order with delete_project and seal_revision to prevent AB-BA
+    # deadlocks) before rechecking status/duplicates and inserting.
+    try:
+        locked_project = db.execute(
+            select(Project)
+            .where(Project.id == project_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if locked_project is None:
+            raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
+        locked_rev = db.execute(
+            select(DesignRevision)
+            .where(DesignRevision.id == rev_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if locked_rev is None:
+            raise AppError(404, "REVISION_NOT_FOUND", "Design revision not found")
+        if locked_rev.status == RevisionStatus.SEALED:
+            raise AppError(
+                409,
+                "REVISION_IMMUTABLE",
+                "Cannot upload files to a sealed design revision; create a new revision instead",
+            )
+
+        duplicate = db.execute(
+            select(SourceFile.id).where(
+                SourceFile.revision_id == rev_id,
+                SourceFile.relative_path == normalized_path,
+            )
+        ).scalar_one_or_none()
+        if duplicate is not None:
+            raise AppError(
+                409,
+                "DUPLICATE_FILE_PATH",
+                f"File '{normalized_path}' already exists in this revision",
+            )
+
+        sf = SourceFile(
+            id=file_id,
+            revision_id=rev_id,
+            project_id=project_id,
+            relative_path=normalized_path,
+            file_kind=kind,
+            content_type=content_type,
+            size_bytes=stored.size_bytes,
+            sha256_hash=stored.sha256_hash,
+            storage_bucket=stored.bucket,
+            storage_key=stored.key,
+            uploaded_by=user_id,
+        )
+        db.add(sf)
+        record_audit_log(
+            db,
+            action="file.upload",
+            resource_type="source_file",
+            resource_id=sf.id,
+            organization_id=org_id,
+            actor_user_id=user_id,
+            request=request,
+            details={
+                "relative_path": normalized_path,
+                "size_bytes": stored.size_bytes,
+                "sha256": stored.sha256_hash,
+            },
+        )
+        db.commit()
+    except AppError:
+        try:
+            db.rollback()
+        finally:
+            _safe_delete_object(storage, stored.key)
+        raise
+    except IntegrityError as exc:
+        try:
+            db.rollback()
+        finally:
+            _safe_delete_object(storage, stored.key)
+        if _is_duplicate_source_file_error(exc):
+            raise AppError(
+                409,
+                "DUPLICATE_FILE_PATH",
+                f"File '{normalized_path}' already exists in this revision",
+            ) from exc
+        raise
+    except Exception:
+        try:
+            db.rollback()
+        finally:
+            _safe_delete_object(storage, stored.key)
+        raise
+
     db.refresh(sf)
     return SourceFileResponse.model_validate(sf)
 

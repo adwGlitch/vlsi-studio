@@ -155,7 +155,10 @@ def refresh(
 
     token_digest = hash_token(raw_refresh)
     session = db.execute(
-        select(AuthSession).where(AuthSession.refresh_token_hash == token_digest)
+        select(AuthSession)
+        .where(AuthSession.refresh_token_hash == token_digest)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
     now = utcnow()
     if session is None or session.revoked_at is not None:

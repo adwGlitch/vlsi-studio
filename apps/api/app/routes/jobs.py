@@ -197,7 +197,16 @@ def cancel_job(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> JobResponse:
-    job = _get_authorized_job(db, job_id, current_user.id, Role.ENGINEER)
+    _get_authorized_job(db, job_id, current_user.id, Role.ENGINEER)
+    job = db.execute(
+        select(EdaJob)
+        .where(EdaJob.id == job_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if job is None:
+        db.rollback()
+        raise AppError(404, "JOB_NOT_FOUND", "Job not found")
     transition_job_status(db, job, target_status=JobStatus.CANCELLED)
     record_audit_log(
         db,
