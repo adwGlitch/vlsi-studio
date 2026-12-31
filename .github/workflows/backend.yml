@@ -167,9 +167,19 @@ jobs:
         env:
           VLSI_TEST_POSTGRES_URL: postgresql+psycopg://vlsi:ci_only_password@localhost:5432/vlsi_studio_ci
         run: |
-          pytest -v
-          pytest -m postgres -v
-          pytest tests/performance/test_api_baseline.py -v
+          run_pytest() {
+            local label="$1"
+            shift
+            if ! pytest "$@" --tb=short 2>&1 | tee /tmp/pytest_out.txt; then
+              summary="$(tail -n 35 /tmp/pytest_out.txt | tr '\n' ' ' | cut -c1-1200)"
+              echo "::error title=pytest-fail-${label}::${summary}"
+              exit 1
+            fi
+          }
+          set -o pipefail
+          run_pytest nonpg -m "not postgres" -v
+          run_pytest postgres -m postgres -v
+          run_pytest perf tests/performance/test_api_baseline.py -v
       - name: Cleanup MinIO container
         if: always()
         run: |
