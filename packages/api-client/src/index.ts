@@ -97,11 +97,14 @@ export class VlsiApiClient {
 
   private async tryRefresh(): Promise<boolean> {
     if (!this.refreshPromise) {
-      this.refreshPromise = this.fetchImpl(this.apiUrl("/auth/refresh"), {
-        method: "POST",
-        credentials: "include",
-        headers: { "X-Requested-With": "VLSI-Studio" },
-      })
+      this.refreshPromise = Promise.resolve()
+        .then(() =>
+          this.fetchImpl(this.apiUrl("/auth/refresh"), {
+            method: "POST",
+            credentials: "include",
+            headers: { "X-Requested-With": "VLSI-Studio" },
+          }),
+        )
         .then((res) => res.ok)
         .catch(() => false)
         .finally(() => {
@@ -117,6 +120,11 @@ export class VlsiApiClient {
     init: RequestInit = {},
     allowRefresh = true,
   ): Promise<T> {
+    const normalizedPath = `/${path.replace(/^\/+/, "")}`;
+    const rawPathOnly = normalizedPath.split(/[?#]/)[0] ?? normalizedPath;
+    const canonicalPath = rawPathOnly.replace(/\/+/g, "/").replace(/\/$/, "") || "/";
+    const resolvedPath = new URL(canonicalPath, "http://localhost").pathname;
+
     const headers = new Headers(init.headers);
     if (!headers.has("X-Requested-With")) {
       headers.set("X-Requested-With", "VLSI-Studio");
@@ -125,16 +133,17 @@ export class VlsiApiClient {
       headers.set("Content-Type", "application/json");
     }
 
-    const res = await this.fetchImpl(this.apiUrl(path), {
+    const res = await this.fetchImpl(this.apiUrl(normalizedPath), {
       ...init,
       headers,
       credentials: "include",
     });
 
-    if (res.status === 401 && allowRefresh && !path.startsWith("/auth/")) {
+    const canRefreshPath = !resolvedPath.startsWith("/auth/") || resolvedPath === "/auth/me";
+    if (res.status === 401 && allowRefresh && canRefreshPath) {
       const refreshed = await this.tryRefresh();
       if (refreshed) {
-        return this.request(path, schema, init, false);
+        return this.request(normalizedPath, schema, init, false);
       }
     }
 

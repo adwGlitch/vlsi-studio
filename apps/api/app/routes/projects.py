@@ -225,8 +225,14 @@ def delete_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Response:
-    project = db.get(Project, project_id)
+    project = db.execute(
+        select(Project)
+        .where(Project.id == project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if project is None:
+        db.rollback()
         raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
     require_project_role(db, project, current_user.id, Role.ADMIN)
 

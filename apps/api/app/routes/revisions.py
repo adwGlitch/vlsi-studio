@@ -195,26 +195,53 @@ def seal_revision(
         raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
     require_project_role(db, project, current_user.id, Role.ENGINEER)
 
-    if rev.status == RevisionStatus.SEALED:
+    rev_id = rev.id
+    project_id = project.id
+    org_id = project.organization_id
+    actor_user_id = current_user.id
+    db.rollback()
+
+    # Lock parent project FOR SHARE then design_revisions FOR UPDATE (consistent
+    # parent->child lock order with upload_revision_file and delete_project).
+    locked_project = db.execute(
+        select(Project)
+        .where(Project.id == project_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked_project is None:
+        db.rollback()
+        raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
+    locked_rev = db.execute(
+        select(DesignRevision)
+        .where(DesignRevision.id == rev_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked_rev is None:
+        db.rollback()
+        raise AppError(404, "REVISION_NOT_FOUND", "Design revision not found")
+    if locked_rev.status == RevisionStatus.SEALED:
+        db.rollback()
         raise AppError(
             409, "REVISION_ALREADY_SEALED", "Design revision is already sealed and immutable"
         )
 
-    manifest, manifest_hash = _compute_manifest(db, rev)
-    rev.manifest_json = manifest
-    rev.manifest_hash = manifest_hash
-    rev.status = RevisionStatus.SEALED
-    rev.sealed_at = utcnow()
+    manifest, manifest_hash = _compute_manifest(db, locked_rev)
+    locked_rev.manifest_json = manifest
+    locked_rev.manifest_hash = manifest_hash
+    locked_rev.status = RevisionStatus.SEALED
+    locked_rev.sealed_at = utcnow()
     record_audit_log(
         db,
         action="revision.seal",
         resource_type="design_revision",
-        resource_id=rev.id,
-        organization_id=project.organization_id,
-        actor_user_id=current_user.id,
+        resource_id=locked_rev.id,
+        organization_id=org_id,
+        actor_user_id=actor_user_id,
         request=request,
         details={"manifest_hash": manifest_hash, "file_count": manifest["file_count"]},
     )
     db.commit()
-    db.refresh(rev)
-    return _enrich_revision(db, rev)
+    db.refresh(locked_rev)
+    return _enrich_revision(db, locked_rev)

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -29,7 +30,7 @@ from app.models import (
     WorkerType,
 )
 from app.services.event_bus import emit_job_ws_event
-from app.services.state_machine import TERMINAL_JOB_STATUSES, validate_job_transition
+from app.services.state_machine import validate_job_transition
 from app.services.storage import (
     build_artifact_storage_key,
     get_storage,
@@ -174,15 +175,131 @@ def submit_job(
     return job, False
 
 
-def claim_next_job(db: Session, worker: Worker) -> EdaJob | None:
-    """Atomically claim the oldest eligible QUEUED job for a worker."""
+def _reload_job(db: Session, job_id: uuid.UUID) -> EdaJob | None:
+    return db.execute(
+        select(EdaJob).where(EdaJob.id == job_id).execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+
+def _lock_job(db: Session, job_id: uuid.UUID) -> EdaJob | None:
+    query = select(EdaJob).where(EdaJob.id == job_id).execution_options(populate_existing=True)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        query = query.with_for_update()
+    return db.execute(query).scalar_one_or_none()
+
+
+def _target_worker_type_clause(expected_worker_type: WorkerType) -> Any:
+    """SQL predicate matching unpinned jobs or jobs pinned to expected_worker_type.
+
+    Compatible with both PostgreSQL (JSONB) and SQLite (JSON).
+    """
+    target_expr = EdaJob.payload_json["target_worker_type"].as_string()
+    return or_(
+        target_expr.is_(None),
+        target_expr == "",
+        target_expr == expected_worker_type.value,
+    )
+
+
+def _atomic_claim_job(
+    db: Session,
+    job_id: uuid.UUID,
+    *,
+    worker_id: uuid.UUID | None,
+    expected_worker_type: WorkerType | None = None,
+    expected_organization_id: uuid.UUID | None = None,
+    worker_name: str | None = None,
+) -> EdaJob | None:
+    """Atomically claim a QUEUED, unowned job via conditional SQL UPDATE.
+
+    Returns the reloaded job and emits CLAIMED only when `rowcount == 1`;
+    otherwise returns None without modifying state or emitting events.
+    """
     settings = get_settings()
     now = utcnow()
+    conditions = [
+        EdaJob.id == job_id,
+        EdaJob.status == JobStatus.QUEUED,
+        EdaJob.worker_id.is_(None),
+    ]
+    if expected_worker_type is not None:
+        conditions.append(_target_worker_type_clause(expected_worker_type))
+    if expected_worker_type == WorkerType.SELF_HOSTED:
+        if expected_organization_id is None:
+            return None
+        conditions.append(EdaJob.organization_id == expected_organization_id)
+
+    result = cast(
+        CursorResult[Any],
+        db.execute(
+            update(EdaJob)
+            .where(*conditions)
+            .values(
+                status=JobStatus.CLAIMED,
+                worker_id=worker_id,
+                claimed_at=now,
+                lease_expires_at=now + timedelta(seconds=settings.job_lease_seconds),
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    if result.rowcount != 1:
+        return None
+
+    job = _reload_job(db, job_id)
+    if job is None:
+        return None
+
+    if expected_worker_type is not None:
+        worker_type_label = expected_worker_type.value
+        if worker_name:
+            message = f"Claimed by worker '{worker_name}' ({worker_type_label})"
+            payload: dict[str, Any] = {
+                "worker_name": worker_name,
+                "worker_type": worker_type_label,
+            }
+        elif worker_id is not None:
+            message = f"Claimed by worker {worker_id} ({worker_type_label})"
+            payload = {"worker_type": worker_type_label}
+        else:
+            message = f"Claimed by {worker_type_label.lower()} worker ({worker_type_label})"
+            payload = {"worker_type": worker_type_label}
+    elif worker_name:
+        message = f"Claimed by worker '{worker_name}'"
+        payload = {"worker_name": worker_name}
+    elif worker_id is not None:
+        message = f"Claimed by worker {worker_id}"
+        payload = {}
+    else:
+        message = "Claimed for execution"
+        payload = {}
+
+    append_job_event(
+        db,
+        job,
+        event_type=JobEventType.CLAIMED,
+        message=message,
+        worker_id=worker_id,
+        payload=payload,
+    )
+    return job
+
+
+def claim_next_job(db: Session, worker: Worker) -> EdaJob | None:
+    """Atomically claim the oldest eligible QUEUED job for a worker."""
+    # Filter eligibility in SQL before LIMIT so ineligible rows never starve later jobs.
+    # Future PG optimization: consider a partial functional index on
+    # (status, organization_id, CAST((payload_json ->> 'target_worker_type') AS VARCHAR),
+    # queued_at, id) WHERE status = 'QUEUED' AND worker_id IS NULL (no Alembic migration here).
     query = (
-        select(EdaJob)
-        .join(Project, Project.id == EdaJob.project_id)
-        .where(EdaJob.status == JobStatus.QUEUED)
-        .order_by(EdaJob.queued_at.asc())
+        select(EdaJob.id)
+        .where(
+            EdaJob.status == JobStatus.QUEUED,
+            EdaJob.worker_id.is_(None),
+            _target_worker_type_clause(worker.worker_type),
+        )
+        .order_by(EdaJob.queued_at.asc(), EdaJob.id.asc())
     )
     # Self-hosted workers may only claim jobs from their own organization.
     if worker.worker_type == WorkerType.SELF_HOSTED:
@@ -191,26 +308,23 @@ def claim_next_job(db: Session, worker: Worker) -> EdaJob | None:
         query = query.where(EdaJob.organization_id == worker.organization_id)
 
     if db.bind is not None and db.bind.dialect.name == "postgresql":
-        query = query.with_for_update(skip_locked=True)
-    candidates = db.execute(query.limit(20)).scalars().all()
-    for job in candidates:
-        desired_type = job.payload_json.get("target_worker_type")
-        if desired_type and desired_type != worker.worker_type.value:
-            continue
-        validate_job_transition(job.status, JobStatus.CLAIMED)
-        job.status = JobStatus.CLAIMED
-        job.worker_id = worker.id
-        job.claimed_at = now
-        job.lease_expires_at = now + timedelta(seconds=settings.job_lease_seconds)
-        append_job_event(
+        # Lock a single row so concurrent PG workers never block/skip unclaimed rows.
+        query = query.with_for_update(of=EdaJob, skip_locked=True)
+        candidate_limit = 1
+    else:
+        candidate_limit = 20
+    candidate_ids = db.execute(query.limit(candidate_limit)).scalars().all()
+    for job_id in candidate_ids:
+        claimed = _atomic_claim_job(
             db,
-            job,
-            event_type=JobEventType.CLAIMED,
-            message=f"Claimed by worker '{worker.name}' ({worker.worker_type.value})",
+            job_id,
             worker_id=worker.id,
-            payload={"worker_name": worker.name, "worker_type": worker.worker_type.value},
+            expected_worker_type=worker.worker_type,
+            expected_organization_id=worker.organization_id,
+            worker_name=worker.name,
         )
-        return job
+        if claimed is not None:
+            return claimed
     return None
 
 
@@ -336,7 +450,11 @@ def recover_stale_jobs_and_workers(db: Session) -> dict[str, int]:
         .scalars()
         .all()
     )
-    for job in active_jobs:
+    for candidate_job in active_jobs:
+        # Re-read under row lock on PG so recovery cannot overwrite a job that just completed.
+        job = _lock_job(db, candidate_job.id)
+        if job is None or job.status not in (JobStatus.CLAIMED, JobStatus.RUNNING):
+            continue
         # Execution timeout check
         ref_start = job.started_at or job.claimed_at
         if ref_start is not None:
@@ -439,77 +557,178 @@ def store_job_artifact(
     return artifact
 
 
+def _is_fenced_owner(
+    job: EdaJob | None,
+    *,
+    expected_status: JobStatus,
+    owner_id: uuid.UUID | None,
+    claim_retry_count: int,
+    claim_claimed_at: Any,
+) -> bool:
+    return (
+        job is not None
+        and job.status == expected_status
+        and job.worker_id == owner_id
+        and job.retry_count == claim_retry_count
+        and job.claimed_at == claim_claimed_at
+    )
+
+
 def execute_reference_job_inline(
     db: Session, job_id: uuid.UUID, worker: Worker | None = None
 ) -> EdaJob:
     """Execute a queued REFERENCE job synchronously (used by Celery eager/local worker runs)."""
     from reference_worker.task import run_manifest_digest
 
-    job = db.get(EdaJob, job_id)
-    if job is None:
-        raise AppError(404, "JOB_NOT_FOUND", "Job not found")
-    if job.status in TERMINAL_JOB_STATUSES:
-        return job
+    owner_id = worker.id if worker is not None else None
+    owner_type = worker.worker_type if worker is not None else WorkerType.CLOUD
 
-    revision = db.get(DesignRevision, job.revision_id)
+    claimed = _atomic_claim_job(
+        db,
+        job_id,
+        worker_id=owner_id,
+        expected_worker_type=owner_type,
+        expected_organization_id=worker.organization_id if worker is not None else None,
+        worker_name=worker.name if worker is not None else None,
+    )
+    if claimed is None:
+        existing = _reload_job(db, job_id)
+        if existing is None:
+            raise AppError(404, "JOB_NOT_FOUND", "Job not found")
+        return existing
+
+    # Persist ownership immediately and capture scalars before commit.
+    claim_retry_count = claimed.retry_count
+    claim_claimed_at = claimed.claimed_at
+    claimed_revision_id = claimed.revision_id
+    db.commit()
+
+    revision = db.get(DesignRevision, claimed_revision_id)
     if revision is None:
-        return transition_job_status(
+        locked_job = _lock_job(db, job_id)
+        if not _is_fenced_owner(
+            locked_job,
+            expected_status=JobStatus.CLAIMED,
+            owner_id=owner_id,
+            claim_retry_count=claim_retry_count,
+            claim_claimed_at=claim_claimed_at,
+        ):
+            db.commit()
+            return locked_job if locked_job is not None else claimed
+        assert locked_job is not None
+        transition_job_status(
             db,
-            job,
+            locked_job,
             target_status=JobStatus.FAILED,
+            worker_id=owner_id,
             error_code="REVISION_MISSING",
             error_message="Referenced design revision could not be loaded",
         )
+        db.commit()
+        return locked_job
 
-    if job.status == JobStatus.QUEUED:
-        transition_job_status(
-            db, job, target_status=JobStatus.CLAIMED, worker_id=worker.id if worker else None
-        )
-    if worker is not None:
-        job.worker_id = worker.id
-    if job.status == JobStatus.CLAIMED:
-        transition_job_status(
-            db, job, target_status=JobStatus.RUNNING, worker_id=worker.id if worker else None
-        )
+    run_started_at = utcnow()
+    running_where = [
+        EdaJob.id == job_id,
+        EdaJob.status == JobStatus.CLAIMED,
+        EdaJob.worker_id.is_(None) if owner_id is None else EdaJob.worker_id == owner_id,
+        EdaJob.retry_count == claim_retry_count,
+        (
+            EdaJob.claimed_at.is_(None)
+            if claim_claimed_at is None
+            else EdaJob.claimed_at == claim_claimed_at
+        ),
+    ]
+    start_result = cast(
+        CursorResult[Any],
+        db.execute(
+            update(EdaJob)
+            .where(*running_where)
+            .values(
+                status=JobStatus.RUNNING,
+                started_at=func.coalesce(EdaJob.started_at, run_started_at),
+                lease_expires_at=(
+                    run_started_at + timedelta(seconds=get_settings().job_lease_seconds)
+                ),
+                updated_at=run_started_at,
+            )
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    if start_result.rowcount != 1:
+        existing = _reload_job(db, job_id)
+        db.commit()
+        return existing if existing is not None else claimed
+
+    job = _reload_job(db, job_id)
+    if job is None:
+        db.commit()
+        return claimed
+    revision_id = revision.id
+    manifest = revision.manifest_json or {}
+    manifest_hash = revision.manifest_hash
+    task_name = str(job.config_json.get("task_name", "manifest_digest"))
+    append_job_event(
+        db,
+        job,
+        event_type=JobEventType.STARTED,
+        message="Job execution started",
+        worker_id=owner_id,
+    )
     db.commit()
 
     storage = get_storage()
     files = (
         db.execute(
             select(SourceFile)
-            .where(SourceFile.revision_id == revision.id)
+            .where(SourceFile.revision_id == revision_id)
             .order_by(SourceFile.relative_path)
         )
         .scalars()
         .all()
     )
+    # Close read transaction before staging/executing so no idle-in-transaction lock stays open.
+    db.commit()
     staged: dict[str, bytes] = {}
     for sf in files:
         staged[sf.relative_path] = storage.get_bytes(sf.storage_key)
 
     result = run_manifest_digest(
-        job_id=str(job.id),
-        revision_id=str(revision.id),
-        manifest=revision.manifest_json or {},
-        manifest_hash=revision.manifest_hash,
+        job_id=str(job_id),
+        revision_id=str(revision_id),
+        manifest=manifest,
+        manifest_hash=manifest_hash,
         staged_files=staged,
-        task_name=str(job.config_json.get("task_name", "manifest_digest")),
+        task_name=task_name,
         isolation_mode="restricted_local",
     )
+
+    locked_job = _lock_job(db, job_id)
+    if not _is_fenced_owner(
+        locked_job,
+        expected_status=JobStatus.RUNNING,
+        owner_id=owner_id,
+        claim_retry_count=claim_retry_count,
+        claim_claimed_at=claim_claimed_at,
+    ):
+        db.commit()
+        return locked_job if locked_job is not None else job
+    assert locked_job is not None
+
     for line in result.logs:
         append_job_event(
             db,
-            job,
+            locked_job,
             event_type=JobEventType.LOG,
             level=LogLevel.ERROR if line.startswith("ERROR:") else LogLevel.INFO,
             message=line,
-            worker_id=worker.id if worker else None,
+            worker_id=owner_id,
         )
 
     if result.success and result.artifact_bytes is not None:
         store_job_artifact(
             db,
-            job=job,
+            job=locked_job,
             name=result.artifact_name,
             data=result.artifact_bytes,
             content_type="application/json",
@@ -521,20 +740,20 @@ def execute_reference_job_inline(
         )
         transition_job_status(
             db,
-            job,
+            locked_job,
             target_status=JobStatus.SUCCESS,
-            worker_id=worker.id if worker else None,
+            worker_id=owner_id,
             result_json=result.summary,
         )
     else:
         transition_job_status(
             db,
-            job,
+            locked_job,
             target_status=JobStatus.FAILED,
-            worker_id=worker.id if worker else None,
+            worker_id=owner_id,
             error_code="REFERENCE_EXECUTION_FAILED",
             error_message=result.error_message or "Reference task failed",
             result_json=result.summary,
         )
     db.commit()
-    return job
+    return locked_job

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
+import logging
 import re
 import uuid
 from abc import ABC, abstractmethod
@@ -16,6 +16,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import Settings, get_settings
 from app.errors import AppError
+
+logger = logging.getLogger(__name__)
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -136,8 +138,10 @@ class S3StorageBackend(StorageBackend):
             raise AppError(503, "STORAGE_ERROR", "Object storage read failed") from exc
 
     def delete_object(self, key: str) -> None:
-        with contextlib.suppress(BotoCoreError, ClientError):
+        try:
             self._client.delete_object(Bucket=self.bucket, Key=key)
+        except (BotoCoreError, ClientError) as exc:
+            logger.warning("S3 delete_object failed for key=%s (%s)", key, type(exc).__name__)
 
     def healthcheck(self) -> tuple[bool, str]:
         try:

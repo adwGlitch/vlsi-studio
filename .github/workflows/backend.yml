@@ -163,9 +163,12 @@ jobs:
           ruff format --check apps workers core engines tests
       - name: Pyright type check
         run: pyright
-      - name: Pytest suite (unit, integration, security, performance)
+      - name: Pytest suite (unit, integration, security, performance, live PG 16 concurrency)
+        env:
+          VLSI_TEST_POSTGRES_URL: postgresql+psycopg://vlsi:ci_only_password@localhost:5432/vlsi_studio_ci
         run: |
           pytest -v
+          pytest -m postgres -v
           pytest tests/performance/test_api_baseline.py -v
       - name: Cleanup MinIO container
         if: always()
