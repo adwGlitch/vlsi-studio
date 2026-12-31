@@ -1,4 +1,4 @@
-"""Run VLSI Studio API locally in standalone dev mode (SQLite + local storage + memory event bus)."""
+"""Run VLSI Studio API locally in standalone dev mode (SQLite + local storage + memory bus)."""
 
 from __future__ import annotations
 
