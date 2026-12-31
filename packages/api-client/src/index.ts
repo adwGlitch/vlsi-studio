@@ -81,6 +81,7 @@ export class VlsiApiClient {
   private readonly wsBaseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private refreshPromise: Promise<boolean> | null = null;
+  private authEpoch = 0;
 
   constructor(options: VlsiApiClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -97,7 +98,8 @@ export class VlsiApiClient {
 
   private async tryRefresh(): Promise<boolean> {
     if (!this.refreshPromise) {
-      this.refreshPromise = Promise.resolve()
+      const refreshEpoch = this.authEpoch;
+      const promise = Promise.resolve()
         .then(() =>
           this.fetchImpl(this.apiUrl("/auth/refresh"), {
             method: "POST",
@@ -105,11 +107,14 @@ export class VlsiApiClient {
             headers: { "X-Requested-With": "VLSI-Studio" },
           }),
         )
-        .then((res) => res.ok)
+        .then((res) => res.ok && this.authEpoch === refreshEpoch)
         .catch(() => false)
         .finally(() => {
-          this.refreshPromise = null;
+          if (this.refreshPromise === promise) {
+            this.refreshPromise = null;
+          }
         });
+      this.refreshPromise = promise;
     }
     return this.refreshPromise;
   }
@@ -133,6 +138,7 @@ export class VlsiApiClient {
       headers.set("Content-Type", "application/json");
     }
 
+    const reqEpoch = this.authEpoch;
     const res = await this.fetchImpl(this.apiUrl(normalizedPath), {
       ...init,
       headers,
@@ -140,9 +146,9 @@ export class VlsiApiClient {
     });
 
     const canRefreshPath = !resolvedPath.startsWith("/auth/") || resolvedPath === "/auth/me";
-    if (res.status === 401 && allowRefresh && canRefreshPath) {
+    if (res.status === 401 && allowRefresh && canRefreshPath && reqEpoch === this.authEpoch) {
       const refreshed = await this.tryRefresh();
-      if (refreshed) {
+      if (refreshed && reqEpoch === this.authEpoch) {
         return this.request(normalizedPath, schema, init, false);
       }
     }
@@ -185,25 +191,33 @@ export class VlsiApiClient {
   }
 
   // Auth
-  register(input: { email: string; password: string; full_name: string }): Promise<User> {
-    return this.request(
+  async register(input: { email: string; password: string; full_name: string }): Promise<User> {
+    const user = await this.request(
       "/auth/register",
       UserSchema,
       { method: "POST", body: JSON.stringify(input) },
       false,
     );
+    this.authEpoch += 1;
+    this.refreshPromise = null;
+    return user;
   }
 
-  login(input: { email: string; password: string }): Promise<User> {
-    return this.request(
+  async login(input: { email: string; password: string }): Promise<User> {
+    const user = await this.request(
       "/auth/login",
       UserSchema,
       { method: "POST", body: JSON.stringify(input) },
       false,
     );
+    this.authEpoch += 1;
+    this.refreshPromise = null;
+    return user;
   }
 
   logout(): Promise<void> {
+    this.authEpoch += 1;
+    this.refreshPromise = null;
     return this.request("/auth/logout", z.undefined(), { method: "POST" }, false);
   }
 

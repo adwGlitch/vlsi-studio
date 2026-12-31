@@ -85,6 +85,10 @@ class StorageBackend(ABC):
         """Remove an object cleanly if it exists."""
 
     @abstractmethod
+    def delete_object_checked(self, key: str) -> bool:
+        """Remove an object if it exists; return True if deleted/absent, False on failure."""
+
+    @abstractmethod
     def healthcheck(self) -> tuple[bool, str]:
         """Verify storage backend connectivity."""
 
@@ -101,8 +105,9 @@ class S3StorageBackend(StorageBackend):
             use_ssl=settings.s3_use_ssl,
             config=Config(
                 signature_version="s3v4",
-                connect_timeout=3,
-                read_timeout=10,
+                connect_timeout=2,
+                read_timeout=5,
+                retries={"max_attempts": 2},
                 s3={"addressing_style": "path"},
             ),
         )
@@ -137,11 +142,22 @@ class S3StorageBackend(StorageBackend):
         except BotoCoreError as exc:
             raise AppError(503, "STORAGE_ERROR", "Object storage read failed") from exc
 
-    def delete_object(self, key: str) -> None:
+    def delete_object_checked(self, key: str) -> bool:
         try:
             self._client.delete_object(Bucket=self.bucket, Key=key)
-        except (BotoCoreError, ClientError) as exc:
+            return True
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            if code in ("NoSuchKey", "NotFound", "404"):
+                return True
             logger.warning("S3 delete_object failed for key=%s (%s)", key, type(exc).__name__)
+            return False
+        except BotoCoreError as exc:
+            logger.warning("S3 delete_object failed for key=%s (%s)", key, type(exc).__name__)
+            return False
+
+    def delete_object(self, key: str) -> None:
+        self.delete_object_checked(key)
 
     def healthcheck(self) -> tuple[bool, str]:
         try:
@@ -187,10 +203,17 @@ class LocalStorageBackend(StorageBackend):
             raise AppError(404, "OBJECT_NOT_FOUND", "Stored object not found")
         return target.read_bytes()
 
-    def delete_object(self, key: str) -> None:
-        target = self._resolve_key(key)
-        if target.is_file():
+    def delete_object_checked(self, key: str) -> bool:
+        try:
+            target = self._resolve_key(key)
             target.unlink(missing_ok=True)
+            return True
+        except (OSError, AppError) as exc:
+            logger.warning("Local delete_object failed for key=%s (%s)", key, type(exc).__name__)
+            return False
+
+    def delete_object(self, key: str) -> None:
+        self.delete_object_checked(key)
 
     def healthcheck(self) -> tuple[bool, str]:
         return self.root_dir.is_dir(), f"local:{self.root_dir.name}"

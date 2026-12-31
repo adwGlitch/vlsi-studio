@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     job_max_retries: int = 2
     job_lease_seconds: int = 120
     worker_heartbeat_timeout_seconds: int = 90
+    recovery_interval_seconds: int = Field(default=30, ge=5)
+    recovery_lock_ttl_seconds: int = Field(default=25, ge=5)
     reference_execution_mode: Literal["docker", "restricted_local"] = "docker"
     reference_image: str = "vlsi-studio/reference-task:0.1.0-m1"
 

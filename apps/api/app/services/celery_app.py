@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
 import uuid
+from datetime import UTC, datetime
+from typing import Any
 
+import redis
 from celery import Celery
+from sqlalchemy import select
 
 from app.config import get_settings
 from app.database import get_session_factory
+from app.models import EdaJob, JobStatus
 from app.services.job_service import execute_reference_job_inline, recover_stale_jobs_and_workers
+from app.services.storage_cleanup import replay_pending_storage_cleanups
 
 logger = logging.getLogger("vlsi.celery")
+
+RECOVERY_LOCK_KEY = "vlsi:recovery:lock"
+STORAGE_CLEANUP_LOCK_KEY = "vlsi:storage_cleanup:lock"
+RECOVERY_LAST_RUN_KEY = "vlsi:recovery:last_run"
+_RELEASE_LOCK_LUA = (
+    'if redis.call("get", KEYS[1]) == ARGV[1] then '
+    'return redis.call("del", KEYS[1]) '
+    "else return 0 end"
+)
 
 settings = get_settings()
 
@@ -35,7 +52,23 @@ celery_app.conf.update(
     broker_transport_options={"socket_connect_timeout": 5, "socket_timeout": None},
     timezone="UTC",
     enable_utc=True,
+    beat_schedule={
+        "recover-stale-jobs-and-workers": {
+            "task": "vlsi.jobs.recover_stale",
+            "schedule": float(settings.recovery_interval_seconds),
+            "options": {"expires": max(settings.recovery_interval_seconds - 1, 5)},
+        },
+    },
 )
+
+
+def _release_recovery_lock(client: Any, key: str, token: str) -> bool:
+    """Release Redis recovery lock only when owned by token."""
+    try:
+        return bool(client.eval(_RELEASE_LOCK_LUA, 1, key, token))
+    except Exception as exc:
+        logger.warning("Failed to release recovery lock %s (%s)", key, type(exc).__name__)
+        return False
 
 
 @celery_app.task(name="vlsi.jobs.execute_reference", bind=True, max_retries=0)
@@ -50,13 +83,143 @@ def execute_reference_task(self, job_id: str) -> dict[str, str]:
 
 @celery_app.task(name="vlsi.jobs.recover_stale")
 def recover_stale_task() -> dict[str, int]:
+    cfg = get_settings()
+    skipped_summary = {
+        "skipped": 1,
+        "workers_marked_offline": 0,
+        "jobs_requeued": 0,
+        "jobs_timed_out": 0,
+        "jobs_failed": 0,
+    }
+    redis_client: Any | None = None
+    lock_token: str | None = None
+    lock_acquired = False
+
+    if cfg.event_bus_backend == "redis":
+        try:
+            redis_client = redis.Redis.from_url(
+                cfg.redis_url, socket_connect_timeout=2, socket_timeout=2
+            )
+            lock_token = uuid.uuid4().hex
+            acquired = redis_client.set(
+                RECOVERY_LOCK_KEY,
+                lock_token,
+                nx=True,
+                ex=cfg.recovery_lock_ttl_seconds,
+            )
+            if not acquired:
+                logger.info("Skipping overlapping stale recovery tick; lock is held")
+                return skipped_summary
+            lock_acquired = True
+        except Exception as exc:
+            logger.warning(
+                "Skipping stale recovery tick because Redis lock failed (%s)",
+                type(exc).__name__,
+            )
+            if redis_client is not None:
+                with contextlib.suppress(Exception):
+                    redis_client.close()
+            return skipped_summary
+
     db = get_session_factory()()
     try:
-        summary = recover_stale_jobs_and_workers(db)
+        # Transaction 1: recover stale jobs/workers and release DB row locks BEFORE any S3 I/O.
+        requeued_ids: list[uuid.UUID] = []
+        summary = recover_stale_jobs_and_workers(
+            db,
+            organization_ids=None,
+            include_global_workers=True,
+            requeued_job_ids=requeued_ids,
+        )
         db.commit()
+
+        if requeued_ids:
+            rows = db.execute(
+                select(EdaJob.id, EdaJob.status, EdaJob.payload_json).where(
+                    EdaJob.id.in_(requeued_ids)
+                )
+            ).all()
+            row_by_id = {row.id: row for row in rows}
+            for jid in requeued_ids:
+                row = row_by_id.get(jid)
+                if row is None or row.status != JobStatus.QUEUED:
+                    continue
+                desired_type = (
+                    row.payload_json.get("target_worker_type")
+                    if isinstance(row.payload_json, dict)
+                    else None
+                )
+                if desired_type is None or desired_type == "" or desired_type == "CLOUD":
+                    enqueue_reference_job(jid)
+            db.commit()
+
+        # Transaction 2: replay pending storage cleanups isolated from job recovery locks.
+        storage_cleanup: dict[str, int] = {
+            "cleanups_attempted": 0,
+            "cleanups_completed": 0,
+            "objects_deleted": 0,
+            "objects_failed": 0,
+        }
+        cleanup_lock_token: str | None = None
+        run_cleanup = True
+        if redis_client is not None:
+            try:
+                cleanup_lock_token = uuid.uuid4().hex
+                run_cleanup = bool(
+                    redis_client.set(STORAGE_CLEANUP_LOCK_KEY, cleanup_lock_token, nx=True, ex=120)
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Skipping storage cleanup replay lock error (%s)", type(exc).__name__
+                )
+                run_cleanup = False
+                cleanup_lock_token = None
+        if run_cleanup:
+            try:
+                storage_cleanup = replay_pending_storage_cleanups(db)
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                logger.warning("Storage cleanup replay failed (%s)", type(exc).__name__)
+            finally:
+                if redis_client is not None and cleanup_lock_token is not None:
+                    _release_recovery_lock(
+                        redis_client, STORAGE_CLEANUP_LOCK_KEY, cleanup_lock_token
+                    )
+
+        if redis_client is not None:
+            heartbeat = {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "skipped": 0,
+                "summary": summary,
+                "storage_cleanup": storage_cleanup,
+            }
+            try:
+                still_owner = True
+                if lock_token is not None:
+                    held = redis_client.get(RECOVERY_LOCK_KEY)
+                    held_str = held.decode("utf-8") if isinstance(held, bytes) else held
+                    still_owner = held_str == lock_token
+                if still_owner:
+                    redis_client.set(
+                        RECOVERY_LAST_RUN_KEY,
+                        json.dumps(heartbeat),
+                        ex=max(cfg.recovery_interval_seconds * 6, 86400),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to record recovery heartbeat %s (%s)",
+                    RECOVERY_LAST_RUN_KEY,
+                    type(exc).__name__,
+                )
         return summary
     finally:
+        if lock_acquired and redis_client is not None and lock_token is not None:
+            _release_recovery_lock(redis_client, RECOVERY_LOCK_KEY, lock_token)
         db.close()
+        if redis_client is not None:
+            with contextlib.suppress(Exception):
+                redis_client.close()
 
 
 def enqueue_reference_job(job_id: uuid.UUID) -> None:

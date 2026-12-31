@@ -477,4 +477,200 @@ describe("VlsiApiClient authentication refresh", () => {
     expect(calls[1]?.headers.get("Content-Type")).toBeNull();
     expect(countRefreshCalls(calls)).toBe(0);
   });
+
+  it("does not retry a pre-logout request when logout() runs during an in-flight refresh", async () => {
+    let meCalls = 0;
+    const staleRefreshStarted = createDeferred<void>();
+    const staleRefreshGate = createDeferred<Response>();
+
+    const { client, calls } = makeClient((call) => {
+      if (call.path === "/auth/me") {
+        meCalls += 1;
+        return unauthorizedResponse("Expired before logout");
+      }
+      if (call.path === "/auth/refresh") {
+        staleRefreshStarted.resolve();
+        return staleRefreshGate.promise;
+      }
+      if (call.path === "/auth/logout") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+
+    const preLogoutMe = client.me();
+    await staleRefreshStarted.promise;
+
+    await expect(client.logout()).resolves.toBeUndefined();
+
+    // Even if the in-flight refresh responds 204 afterwards, the pre-logout request must not retry.
+    staleRefreshGate.resolve(new Response(null, { status: 204 }));
+
+    await expect(preLogoutMe).rejects.toMatchObject({
+      name: "VlsiApiError",
+      status: 401,
+      code: "UNAUTHORIZED",
+      message: "Expired before logout",
+    });
+
+    expect(meCalls).toBe(1);
+    expect(countRefreshCalls(calls)).toBe(1);
+    expect(calls.filter((c) => c.path === "/auth/logout")).toHaveLength(1);
+  });
+
+  it("starts a fresh refresh for a new session even if a pre-logout refresh is still pending", async () => {
+    let refreshAttempt = 0;
+    let accessValid = false;
+    const staleRefreshStarted = createDeferred<void>();
+    const staleRefreshGate = createDeferred<Response>();
+    const newRefreshStarted = createDeferred<void>();
+
+    const { client, calls } = makeClient((call) => {
+      if (call.path === "/auth/me") {
+        return accessValid ? jsonResponse(SAMPLE_USER) : unauthorizedResponse("Expired access");
+      }
+      if (call.path === "/auth/refresh") {
+        refreshAttempt += 1;
+        if (refreshAttempt === 1) {
+          staleRefreshStarted.resolve();
+          return staleRefreshGate.promise;
+        }
+        newRefreshStarted.resolve();
+        accessValid = true;
+        return new Response(null, { status: 204 });
+      }
+      if (call.path === "/auth/logout") {
+        return new Response(null, { status: 204 });
+      }
+      if (call.path === "/auth/login") {
+        return jsonResponse(SAMPLE_USER);
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+
+    const preLogoutMe = client.me();
+    await staleRefreshStarted.promise;
+
+    await client.logout();
+    await expect(
+      client.login({ email: SAMPLE_USER.email, password: "correct-password" }),
+    ).resolves.toEqual(SAMPLE_USER);
+
+    // Post-login request hits 401 while the stale pre-logout refresh has not settled yet.
+    const postLoginMe = client.me();
+    await newRefreshStarted.promise;
+    await expect(postLoginMe).resolves.toEqual(SAMPLE_USER);
+
+    // Settling the stale pre-logout refresh afterwards must not affect the new session.
+    staleRefreshGate.resolve(new Response(null, { status: 204 }));
+    await expect(preLogoutMe).rejects.toMatchObject({
+      name: "VlsiApiError",
+      status: 401,
+    });
+    expect(countRefreshCalls(calls)).toBe(2);
+  });
+
+  it("does not start refresh when logout() runs while the initial request is in flight", async () => {
+    const meStarted = createDeferred<void>();
+    const meGate = createDeferred<Response>();
+
+    const { client, calls } = makeClient((call) => {
+      if (call.path === "/auth/me") {
+        meStarted.resolve();
+        return meGate.promise;
+      }
+      if (call.path === "/auth/logout") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+
+    const preLogoutMe = client.me();
+    await meStarted.promise;
+    await client.logout();
+
+    meGate.resolve(unauthorizedResponse("Stale 401"));
+
+    await expect(preLogoutMe).rejects.toMatchObject({
+      name: "VlsiApiError",
+      status: 401,
+      message: "Stale 401",
+    });
+    expect(countRefreshCalls(calls)).toBe(0);
+    expect(calls.filter((c) => c.path === "/auth/me")).toHaveLength(1);
+  });
+
+  it("coalesces 3 simultaneous /auth/me 401s into strictly 1 POST /auth/refresh", async () => {
+    let accessValid = false;
+    let initial401s = 0;
+    const allInitial401s = createDeferred<void>();
+    const refreshStarted = createDeferred<void>();
+    const refreshGate = createDeferred<Response>();
+
+    const { client, calls } = makeClient((call) => {
+      if (call.path === "/auth/me") {
+        if (accessValid) return jsonResponse(SAMPLE_USER);
+        initial401s += 1;
+        if (initial401s === 3) allInitial401s.resolve();
+        return unauthorizedResponse();
+      }
+      if (call.path === "/auth/refresh") {
+        refreshStarted.resolve();
+        return refreshGate.promise;
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+
+    const pending = Promise.all([client.me(), client.me(), client.me()]);
+    await Promise.all([allInitial401s.promise, refreshStarted.promise]);
+
+    accessValid = true;
+    refreshGate.resolve(new Response(null, { status: 204 }));
+
+    const users = await pending;
+    expect(users).toEqual([SAMPLE_USER, SAMPLE_USER, SAMPLE_USER]);
+    expect(countRefreshCalls(calls)).toBe(1);
+    expect(calls.filter((c) => c.path === "/auth/me")).toHaveLength(6);
+  });
+
+  it("clears refreshPromise after a failed refresh so subsequent login and refresh succeed", async () => {
+    let accessValid = false;
+    let refreshAttempt = 0;
+
+    const { client, calls } = makeClient((call) => {
+      if (call.path === "/auth/me") {
+        return accessValid ? jsonResponse(SAMPLE_USER) : unauthorizedResponse("Expired session");
+      }
+      if (call.path === "/auth/refresh") {
+        refreshAttempt += 1;
+        if (refreshAttempt === 1) {
+          return unauthorizedResponse("Refresh revoked");
+        }
+        accessValid = true;
+        return new Response(null, { status: 204 });
+      }
+      if (call.path === "/auth/login") {
+        accessValid = true;
+        return jsonResponse(SAMPLE_USER);
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+
+    await expect(client.me()).rejects.toMatchObject({
+      name: "VlsiApiError",
+      status: 401,
+      message: "Expired session",
+    });
+    expect(countRefreshCalls(calls)).toBe(1);
+
+    await expect(
+      client.login({ email: SAMPLE_USER.email, password: "correct-password" }),
+    ).resolves.toEqual(SAMPLE_USER);
+    await expect(client.me()).resolves.toEqual(SAMPLE_USER);
+
+    // Expire access again to verify refreshPromise was cleared and a new refresh runs normally.
+    accessValid = false;
+    await expect(client.me()).resolves.toEqual(SAMPLE_USER);
+    expect(countRefreshCalls(calls)).toBe(2);
+  });
 });

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+from datetime import UTC, datetime
+from typing import Any
+
 import redis
 from fastapi import APIRouter, Depends, Response
 from fastapi.responses import JSONResponse
@@ -12,9 +17,60 @@ from app.config import Settings, get_settings
 from app.database import get_db, utcnow
 from app.models import EdaJob, Project, User, Worker, WorkerStatus
 from app.schemas.contracts import HealthResponse, ReadinessDependency, ReadinessResponse
+from app.services.celery_app import RECOVERY_LAST_RUN_KEY
 from app.services.storage import get_storage
 
 router = APIRouter(tags=["health"])
+
+
+def _read_recovery_heartbeat(
+    settings: Settings,
+) -> tuple[str, dict[str, Any] | None, datetime | None]:
+    if settings.event_bus_backend == "memory":
+        return "local_eager_mode", None, None
+
+    client: Any | None = None
+    try:
+        client = redis.Redis.from_url(
+            settings.redis_url, socket_connect_timeout=2, socket_timeout=2
+        )
+        raw = client.get(RECOVERY_LAST_RUN_KEY)
+    except Exception:
+        return "unavailable", None, None
+    finally:
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
+
+    if raw is None:
+        return "unknown", None, None
+
+    try:
+        text_val = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        payload = json.loads(text_val)
+    except Exception:
+        return "unknown", None, None
+
+    if not isinstance(payload, dict):
+        return "unknown", None, None
+
+    raw_ts = payload.get("timestamp")
+    parsed_ts: datetime | None = None
+    if isinstance(raw_ts, str):
+        try:
+            parsed_ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if parsed_ts.tzinfo is None:
+                parsed_ts = parsed_ts.replace(tzinfo=UTC)
+        except ValueError:
+            parsed_ts = None
+
+    if parsed_ts is None:
+        return "unknown", payload, None
+
+    age_seconds = max((utcnow() - parsed_ts).total_seconds(), 0.0)
+    stale_after = max(settings.recovery_interval_seconds * 3, 90)
+    status = "ok" if age_seconds <= stale_after else "stale"
+    return status, payload, parsed_ts
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -87,8 +143,40 @@ def readiness(
     return payload
 
 
+@router.get("/health/recovery")
+def recovery_health(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+    status, heartbeat, parsed_ts = _read_recovery_heartbeat(settings)
+    scheduler = "memory" if settings.event_bus_backend == "memory" else "celery_beat"
+    age_seconds: float | None = None
+    if parsed_ts is not None:
+        age_seconds = round(max((utcnow() - parsed_ts).total_seconds(), 0.0), 2)
+
+    last_summary = (
+        heartbeat.get("summary")
+        if heartbeat is not None and isinstance(heartbeat.get("summary"), dict)
+        else None
+    )
+    last_storage_cleanup = (
+        heartbeat.get("storage_cleanup")
+        if heartbeat is not None and isinstance(heartbeat.get("storage_cleanup"), dict)
+        else None
+    )
+    return {
+        "status": status,
+        "scheduler": scheduler,
+        "interval_seconds": settings.recovery_interval_seconds,
+        "last_run_at": parsed_ts.isoformat() if parsed_ts is not None else None,
+        "age_seconds": age_seconds,
+        "last_summary": last_summary,
+        "last_storage_cleanup": last_storage_cleanup,
+    }
+
+
 @router.get("/metrics", include_in_schema=True)
-def metrics(db: Session = Depends(get_db)) -> Response:
+def metrics(
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Response:
     users = db.execute(select(func.count(User.id))).scalar_one()
     projects = db.execute(select(func.count(Project.id))).scalar_one()
     workers_online = db.execute(
@@ -112,4 +200,18 @@ def metrics(db: Session = Depends(get_db)) -> Response:
     ]
     for status_enum, count in job_counts:
         lines.append(f'vlsi_jobs_total{{status="{status_enum.value}"}} {count}')
+
+    _, _, parsed_ts = _read_recovery_heartbeat(settings)
+    if parsed_ts is not None:
+        lines.extend(
+            [
+                (
+                    "# HELP vlsi_recovery_last_run_timestamp_seconds "
+                    "Unix timestamp of last recovery run"
+                ),
+                "# TYPE vlsi_recovery_last_run_timestamp_seconds gauge",
+                f"vlsi_recovery_last_run_timestamp_seconds {parsed_ts.timestamp():.3f}",
+            ]
+        )
+
     return Response(content="\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")

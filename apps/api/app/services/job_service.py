@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from datetime import timedelta
 from typing import Any, cast
 
@@ -406,8 +407,10 @@ def transition_job_status(
             worker_id=worker_id or job.worker_id,
         )
     elif target_status == JobStatus.QUEUED:
-        # Retry / recovery back to queue
+        # Retry / recovery back to queue (clear attempt timestamps so retry gets fresh timeout)
         job.worker_id = None
+        job.claimed_at = None
+        job.started_at = None
         job.lease_expires_at = None
         job.queued_at = now
         append_job_event(
@@ -420,8 +423,29 @@ def transition_job_status(
     return job
 
 
-def recover_stale_jobs_and_workers(db: Session) -> dict[str, int]:
-    """Detect timed-out workers, expired job leases, and execution timeouts."""
+def recover_stale_jobs_and_workers(
+    db: Session,
+    *,
+    organization_ids: Collection[uuid.UUID] | None = None,
+    include_global_workers: bool = False,
+    requeued_job_ids: list[uuid.UUID] | None = None,
+) -> dict[str, int]:
+    """Detect timed-out workers, expired job leases, and execution timeouts.
+
+    Passing ``organization_ids=None`` performs global recovery and is intended
+    solely for trusted internal scheduler tasks. Tenant-facing callers must pass
+    an explicit collection of authorized organization IDs (empty is fail-closed)
+    with ``include_global_workers=False``.
+    """
+    org_id_set = set(organization_ids) if organization_ids is not None else None
+    if org_id_set is not None and not org_id_set:
+        return {
+            "workers_marked_offline": 0,
+            "jobs_requeued": 0,
+            "jobs_timed_out": 0,
+            "jobs_failed": 0,
+        }
+
     now = utcnow()
     settings = get_settings()
     workers_marked_offline = 0
@@ -430,30 +454,53 @@ def recover_stale_jobs_and_workers(db: Session) -> dict[str, int]:
     jobs_failed = 0
 
     hb_cutoff = now - timedelta(seconds=settings.worker_heartbeat_timeout_seconds)
-    stale_workers = (
-        db.execute(
-            select(Worker).where(
-                Worker.status.in_((WorkerStatus.ONLINE, WorkerStatus.BUSY, WorkerStatus.DEGRADED)),
-                Worker.last_heartbeat_at.is_not(None),
-                Worker.last_heartbeat_at < hb_cutoff,
-            )
+    worker_query = (
+        select(Worker)
+        .where(
+            Worker.status.in_((WorkerStatus.ONLINE, WorkerStatus.BUSY, WorkerStatus.DEGRADED)),
+            Worker.last_heartbeat_at.is_not(None),
+            Worker.last_heartbeat_at < hb_cutoff,
         )
-        .scalars()
-        .all()
+        .execution_options(populate_existing=True)
     )
+    if org_id_set is not None:
+        if include_global_workers:
+            worker_query = worker_query.where(
+                or_(Worker.organization_id.in_(org_id_set), Worker.organization_id.is_(None))
+            )
+        else:
+            worker_query = worker_query.where(Worker.organization_id.in_(org_id_set))
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        worker_query = worker_query.with_for_update()
+
+    stale_workers = db.execute(worker_query).scalars().all()
     for worker in stale_workers:
+        if (
+            org_id_set is not None
+            and worker.organization_id not in org_id_set
+            and not (include_global_workers and worker.organization_id is None)
+        ):
+            continue
+        if (
+            worker.status not in (WorkerStatus.ONLINE, WorkerStatus.BUSY, WorkerStatus.DEGRADED)
+            or worker.last_heartbeat_at is None
+        ):
+            continue
         worker.status = WorkerStatus.OFFLINE
         workers_marked_offline += 1
 
-    active_jobs = (
-        db.execute(select(EdaJob).where(EdaJob.status.in_((JobStatus.CLAIMED, JobStatus.RUNNING))))
-        .scalars()
-        .all()
+    active_jobs_query = select(EdaJob).where(
+        EdaJob.status.in_((JobStatus.CLAIMED, JobStatus.RUNNING))
     )
+    if org_id_set is not None:
+        active_jobs_query = active_jobs_query.where(EdaJob.organization_id.in_(org_id_set))
+    active_jobs = db.execute(active_jobs_query).scalars().all()
     for candidate_job in active_jobs:
         # Re-read under row lock on PG so recovery cannot overwrite a job that just completed.
         job = _lock_job(db, candidate_job.id)
         if job is None or job.status not in (JobStatus.CLAIMED, JobStatus.RUNNING):
+            continue
+        if org_id_set is not None and job.organization_id not in org_id_set:
             continue
         # Execution timeout check
         ref_start = job.started_at or job.claimed_at
@@ -497,6 +544,8 @@ def recover_stale_jobs_and_workers(db: Session) -> dict[str, int]:
                         ),
                     )
                     jobs_requeued += 1
+                    if requeued_job_ids is not None:
+                        requeued_job_ids.append(job.id)
                 else:
                     transition_job_status(
                         db,
@@ -532,7 +581,8 @@ def store_job_artifact(
             "ARTIFACT_TOO_LARGE",
             f"Artifact exceeds maximum size of {settings.max_upload_bytes} bytes",
         )
-    safe_name = name.replace("\\", "/").split("/")[-1][:255] or "artifact.bin"
+    cleaned_name = "".join(ch for ch in name if ord(ch) >= 32 and ord(ch) != 127)
+    safe_name = cleaned_name.replace("\\", "/").split("/")[-1][:255] or "artifact.bin"
     artifact_id = uuid.uuid4()
     storage_key = build_artifact_storage_key(
         job.organization_id, job.project_id, job.id, artifact_id
@@ -552,8 +602,12 @@ def store_job_artifact(
         storage_key=stored.key,
         metadata_json=metadata_json or {},
     )
-    db.add(artifact)
-    db.flush()
+    try:
+        db.add(artifact)
+        db.flush()
+    except Exception:
+        get_storage().delete_object_checked(stored.key)
+        raise
     return artifact
 
 
@@ -725,8 +779,9 @@ def execute_reference_job_inline(
             worker_id=owner_id,
         )
 
+    stored_artifact_key: str | None = None
     if result.success and result.artifact_bytes is not None:
-        store_job_artifact(
+        stored_art = store_job_artifact(
             db,
             job=locked_job,
             name=result.artifact_name,
@@ -738,6 +793,7 @@ def execute_reference_job_inline(
                 "isolation_mode": "restricted_local",
             },
         )
+        stored_artifact_key = stored_art.storage_key
         transition_job_status(
             db,
             locked_job,
@@ -755,5 +811,11 @@ def execute_reference_job_inline(
             error_message=result.error_message or "Reference task failed",
             result_json=result.summary,
         )
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        if stored_artifact_key is not None:
+            get_storage().delete_object_checked(stored_artifact_key)
+        raise
     return locked_job

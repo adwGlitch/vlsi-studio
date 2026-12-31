@@ -7,13 +7,15 @@ import uuid
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, Request, Response, status
-from sqlalchemy import select
+from fastapi.responses import JSONResponse
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.database import get_db, utcnow
 from app.dependencies import get_current_user, require_csrf_header
 from app.errors import AppError
+from app.logging import request_id_ctx
 from app.models import AuditStatus, AuthSession, Organization, OrganizationMember, Role, User
 from app.schemas.contracts import LoginRequest, RegisterRequest, UserResponse
 from app.security.passwords import generate_opaque_token, hash_password, hash_token, verify_password
@@ -142,13 +144,47 @@ def login(
     return UserResponse.model_validate(user)
 
 
+def _unauthorized_clear_cookies(code: str, message: str, settings: Settings) -> JSONResponse:
+    """Return 401 JSONResponse with Set-Cookie deletion headers attached directly."""
+    resp = JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={
+            "error": {
+                "code": code,
+                "message": message,
+                "request_id": request_id_ctx.get(),
+                "details": None,
+            }
+        },
+    )
+    clear_auth_cookies(resp, settings)
+    return resp
+
+
+def _revoke_refresh_descendants(db: Session, start_session: AuthSession, now) -> int:
+    """Revoke descendant sessions along the replaced_by_session_id chain (replay response)."""
+    revoked = 0
+    seen: set[uuid.UUID] = {start_session.id}
+    next_id = start_session.replaced_by_session_id
+    while next_id is not None and next_id not in seen:
+        seen.add(next_id)
+        child = db.get(AuthSession, next_id)
+        if child is None:
+            break
+        if child.revoked_at is None:
+            child.revoked_at = now
+            revoked += 1
+        next_id = child.replaced_by_session_id
+    return revoked
+
+
 @router.post("/refresh", response_model=UserResponse, dependencies=[Depends(require_csrf_header)])
 def refresh(
     request: Request,
     response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-) -> UserResponse:
+) -> UserResponse | JSONResponse:
     raw_refresh = request.cookies.get(settings.refresh_cookie_name)
     if not raw_refresh:
         raise AppError(401, "REFRESH_TOKEN_MISSING", "Refresh session missing")
@@ -161,9 +197,28 @@ def refresh(
         .execution_options(populate_existing=True)
     ).scalar_one_or_none()
     now = utcnow()
-    if session is None or session.revoked_at is not None:
-        clear_auth_cookies(response, settings)
-        raise AppError(401, "REFRESH_TOKEN_INVALID", "Refresh session is invalid or revoked")
+    if session is None:
+        return _unauthorized_clear_cookies(
+            "REFRESH_TOKEN_INVALID", "Refresh session is invalid or revoked", settings
+        )
+    if session.revoked_at is not None:
+        # Detect replay of an already-rotated token and revoke its descendant chain.
+        if session.replaced_by_session_id is not None:
+            revoked_count = _revoke_refresh_descendants(db, session, now)
+            record_audit_log(
+                db,
+                action="auth.refresh_replay_detected",
+                resource_type="session",
+                resource_id=session.id,
+                actor_user_id=session.user_id,
+                status=AuditStatus.DENIED,
+                request=request,
+                details={"revoked_descendants": revoked_count},
+            )
+            db.commit()
+        return _unauthorized_clear_cookies(
+            "REFRESH_TOKEN_INVALID", "Refresh session is invalid or revoked", settings
+        )
 
     expires = (
         session.expires_at
@@ -173,18 +228,34 @@ def refresh(
     if expires < now:
         session.revoked_at = now
         db.commit()
-        clear_auth_cookies(response, settings)
-        raise AppError(401, "REFRESH_TOKEN_EXPIRED", "Refresh session has expired")
+        return _unauthorized_clear_cookies(
+            "REFRESH_TOKEN_EXPIRED", "Refresh session has expired", settings
+        )
 
     user = db.get(User, session.user_id)
     if user is None or not user.is_active:
-        clear_auth_cookies(response, settings)
-        raise AppError(401, "UNAUTHORIZED", "User account is inactive")
+        return _unauthorized_clear_cookies("UNAUTHORIZED", "User account is inactive", settings)
 
-    # Rotate refresh token
+    # Atomically consume refresh session (safe on both PostgreSQL and SQLite).
+    consume = db.execute(
+        update(AuthSession)
+        .where(AuthSession.id == session.id, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if consume.rowcount != 1:  # type: ignore[attr-defined]
+        db.rollback()
+        return _unauthorized_clear_cookies(
+            "REFRESH_TOKEN_INVALID", "Refresh session is invalid or revoked", settings
+        )
+
     new_session = _issue_session(db, response, user=user, request=request, settings=settings)
-    session.revoked_at = now
-    session.replaced_by_session_id = new_session.id
+    db.execute(
+        update(AuthSession)
+        .where(AuthSession.id == session.id)
+        .values(replaced_by_session_id=new_session.id)
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
     return UserResponse.model_validate(user)
 
