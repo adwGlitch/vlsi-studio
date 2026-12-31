@@ -233,10 +233,11 @@ jobs:
               assert st == 204, st
 
               status = api_exec(
-                  "import sys; from botocore.exceptions import ClientError; "
-                  "from app.services.storage import get_storage; "
-                  "st = get_storage(); "
-                  "key = sys.argv[1]; "
+                  "import sys\n"
+                  "from botocore.exceptions import ClientError\n"
+                  "from app.services.storage import get_storage\n"
+                  "st = get_storage()\n"
+                  "key = sys.argv[1]\n"
                   "try:\n"
                   "    st._client.head_object(Bucket=st.bucket, Key=key)\n"
                   "    print('STILL_EXISTS')\n"
