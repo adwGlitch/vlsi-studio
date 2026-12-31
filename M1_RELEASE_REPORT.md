@@ -1,85 +1,68 @@
 # VLSI Studio — M1 Release Report (`v0.1.0-m1` Release Candidate)
 
 **Repository:** https://github.com/adwGlitch/vlsi-studio.git  
+**PR #1 (`develop` → `main`):** https://github.com/adwGlitch/vlsi-studio/pull/1 (`open`, unmerged)  
 **Date:** 2026-12-31  
-**Verified Code Commit (`develop`):** `3e191718c5863e3e7274035bab53637388bb17a8`  
-**Current `main` / `origin/main`:** `517a2c612c117057c73cbdc6cbd992a43822d61b`  
-**Release Tag (`v0.1.0-m1`):** **NOT CREATED** (awaiting explicit human approval to merge `develop → main` and tag)  
-**Release Decision:** **READY FOR HUMAN APPROVAL — ALL 18 MANDATORY M1 GATES VERIFIED GREEN ON `3e19171`**
+**Verified Code Commit (`develop`):** `cbab4953134b2dd12ff9ceaf3686ae269ece9b9e` (**8/8 GitHub Actions runs `completed/success` — 4 `push` + 4 `pull_request`**)  
+**Base (`main` / `origin/main`):** `517a2c612c117057c73cbdc6cbd992a43822d61b`  
+**Release Tag (`v0.1.0-m1`):** **NOT CREATED** (awaiting explicit human merge and tag approval)  
+**Release Status:** **`RELEASE READY — AWAITING HUMAN MERGE APPROVAL`**
 
 > [!NOTE]
-> The release-documentation commit updating this report, [M1_TEST_REPORT.md](M1_TEST_REPORT.md), [M1_SECURITY_REPORT.md](M1_SECURITY_REPORT.md), and [CHANGELOG.md](CHANGELOG.md) follows `3e191718c5863e3e7274035bab53637388bb17a8` (Markdown-only changes). Final CI status on the resulting `develop` HEAD must remain green prior to merging into `main`.
+> The Markdown-only documentation commit updating this report, [M1_TEST_REPORT.md](M1_TEST_REPORT.md), [M1_SECURITY_REPORT.md](M1_SECURITY_REPORT.md), and [CHANGELOG.md](CHANGELOG.md) follows verified code commit `cbab4953134b2dd12ff9ceaf3686ae269ece9b9e`. No merge or tag has been performed.
 
-## 1. Mandatory Release Gate Evaluation (`3e19171`)
+## 1. Codex PR #1 Findings Resolved (`b72bd02` → `cbab495`)
 
-| #   | Gate Requirement                                              | Status   | Evidence                                                                                                                                                                               |
-| --- | ------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | GitHub `Frontend CI` passes on `develop`                      | **PASS** | Run [52914751017](https://github.com/adwGlitch/vlsi-studio/actions/runs/52914751017) (`completed/success`, `3e19171`)                                                                  |
-| 2   | GitHub `Backend CI` passes on `develop`                       | **PASS** | Run [52914751002](https://github.com/adwGlitch/vlsi-studio/actions/runs/52914751002) (`completed/success`, `3e19171`)                                                                  |
-| 3   | GitHub `Infrastructure CI` passes on `develop`                | **PASS** | Run [52914751092](https://github.com/adwGlitch/vlsi-studio/actions/runs/52914751092) (`completed/success`, `3e19171`)                                                                  |
-| 4   | GitHub `Security CI` passes on `develop`                      | **PASS** | Run [52914751026](https://github.com/adwGlitch/vlsi-studio/actions/runs/52914751026) (`completed/success`, `3e19171`)                                                                  |
-| 5   | Docker Compose builds and starts all 7 services               | **PASS** | `Infrastructure CI` Step 5 (`postgres`, `redis`, `minio`, `minio-init`, `api`, `cloud-worker`, `web` healthy; `/api/v1/health/ready` returned `ready` for database, storage, redis)    |
-| 6   | PostgreSQL 16 Alembic migrations pass from zero               | **PASS** | `Backend CI` Step 7 (`upgrade head → downgrade base → upgrade head` on `postgres:16-alpine`)                                                                                           |
-| 7   | Revision immutability trigger enforced on PostgreSQL 16       | **PASS** | `Backend CI` Step 7 verified `trg_design_revisions_immutable` rejects both `UPDATE` and `DELETE` on `SEALED` rows; `Infrastructure CI` Step 6 verified `DELETE /projects/{id}` → `409` |
-| 8   | Redis 7 mandatory auth + Celery dispatch & execution work     | **PASS** | `Infrastructure CI` Step 5 verified unauthenticated `redis-cli ping` returns `NOAUTH`; Step 6 executed live Celery `REFERENCE` job (`redis==6.4.0` + `kombu==5.7.0`) to `SUCCESS`      |
-| 9   | MinIO S3 storage upload/download & SHA-256 integrity          | **PASS** | Distroless `chainguard/minio` bucket init (`init_s3_bucket.py`), `Backend CI` Step 8 round-trip, `Infrastructure CI` Step 6 artifact download + lowercase `x-content-sha256` match     |
-| 10  | Docker-isolated `reference-worker` job passes                 | **PASS** | `Infrastructure CI` Step 7 executed `vlsi-studio/reference-task:ci` with `isolation_mode="docker"`, `integrity_verified=true`, exact SHA-256 match, exit `0`                           |
-| 11  | Container runtime restrictions verified via `docker inspect`  | **PASS** | Verified `User=10001:10001`, `NetworkMode=none`, `ReadonlyRootfs=true`, `CapDrop=["ALL"]`, `no-new-privileges`, `PidsLimit=64`, `Memory=MemorySwap=256 MiB`, `NanoCpus=500000000`      |
-| 12  | Trivy scans (`fs` + all 5 images) have zero blocking findings | **PASS** | `Security CI` Steps 8–15 (`fs`: `vuln,secret,misconfig`; images: `api`, `worker`, `reference-task`, `self-hosted-agent`, `web`; zero `.trivyignore` suppression)                       |
-| 13  | Base images use verified immutable `@sha256:` digests         | **PASS** | All 5 Dockerfiles, `docker-compose.yml`, and `backend.yml` pin full 64-hex digests (see [M1_SECURITY_REPORT.md](M1_SECURITY_REPORT.md))                                                |
-| 14  | Playwright E2E passes against integrated Docker Compose stack | **PASS** | `Infrastructure CI` Step 10 (`completed/success` against live Compose API & Next.js web)                                                                                               |
-| 15  | Real browser screenshots captured and stored                  | **PASS** | CI artifact `playwright-e2e-artifacts` (id `18309186457`, `1,038,452` bytes) + 11 local screenshots in `docs/engineering/screenshots/`                                                 |
-| 16  | Full regression suite passes                                  | **PASS** | Local `pytest` 15/15, `ruff check .` 0, `pyright` 0, `pnpm typecheck` 0, `eslint` 0, `vitest` 2/2, `prettier --check` 0, `pip-audit --strict` 0; all mirrored green in CI              |
-| 17  | Release documentation reflects verified state                 | **PASS** | Updated `M1_RELEASE_REPORT.md`, `M1_TEST_REPORT.md`, `M1_SECURITY_REPORT.md`, `CHANGELOG.md` with exact SHAs, run URLs, and honest gaps                                                |
-| 18  | `develop` ready for human-reviewed PR into `main`             | **PASS** | `origin/develop` verified at `3e19171` (pre-docs commit); `origin/main` untouched at `517a2c6`; no tags created                                                                        |
+| Severity | Finding                                                | Root Cause                                                                                                                                      | Technical Resolution                                                                                                                                                                                                                                                                                                                                    | Verification                                                                                                                                    |
+| -------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **P1**   | Serialize file uploads with revision sealing           | `upload_revision_file` checked `OPEN` before async read/`put_bytes`, then inserted `SourceFile` without row locking                             | Consistent parent→child lock order (`projects` `FOR SHARE` → `design_revisions` `FOR UPDATE` + `populate_existing=True`) in `files.py` and `revisions.py`; snapshot released before I/O; rollback + orphan blob deletion on error; `409 DUPLICATE_FILE_PATH` scoped to `uq_source_file_rev_path`; `projects` `FOR UPDATE` in `delete_project`           | 8 integration tests + 3 live PostgreSQL 16 `pg_locks` concurrency tests in `tests/integration/test_revision_upload_seal_race.py` (**PASS**)     |
+| **P2**   | Require single owner before executing claimed jobs     | Unpinned jobs were enqueued to Celery and claimable by self-hosted workers; `execute_reference_job_inline` ran even on `CLAIMED`/`RUNNING` jobs | Single atomic `_atomic_claim_job` (`UPDATE ... WHERE id=:id AND status='QUEUED' AND worker_id IS NULL` + `target_worker_type` + `SELF_HOSTED` org check); ABA-safe fencing tokens (`retry_count`, `claimed_at`) verified under `_lock_job` at `RUNNING` transition and final write-back; row locking in `cancel_job` & `recover_stale_jobs_and_workers` | 9 integration tests (incl. ABA `worker_id=None` retry) + 1 live PostgreSQL 16 race test in `tests/integration/test_job_ownership.py` (**PASS**) |
+| **P2**   | Filter worker eligibility before limiting candidates   | `claim_next_job` fetched `.limit(20)` queued rows and filtered `target_worker_type` in Python, starving eligible jobs                           | Moved `worker_id IS NULL`, `_target_worker_type_clause`, and `SELF_HOSTED` org scope into SQL `WHERE` before `LIMIT` (selecting scalar `EdaJob.id` only); `ORDER BY queued_at ASC, id ASC`; `LIMIT 1` with `FOR UPDATE OF eda_jobs SKIP LOCKED` on PostgreSQL (`LIMIT 20` on SQLite)                                                                    | 8 integration tests (incl. 25 ineligible jobs ahead, invalid types, org isolation) + 1 live PostgreSQL 16 `SKIP LOCKED` test (**PASS**)         |
+| **P2**   | Refresh expired sessions during bootstrap (`/auth/me`) | `VlsiApiClient.request` excluded all `/auth/*` paths, rejecting `AppShell` `Promise.all` on expired access cookie                               | Normalized path (collapsing `//` and dot-segments) and allowed refresh for non-`/auth/` paths plus exact `/auth/me`; excluded login/register/refresh/logout; wrapped `fetchImpl` in `Promise.resolve().then(...)` so sync throws cannot stick `refreshPromise`; row-locked `AuthSession` `FOR UPDATE` in `auth.py`                                      | 9 Vitest regression tests in `apps/web/src/test/api-client.test.ts` (**11/11 web tests PASS**)                                                  |
 
-## 2. Critical Bugs Caught & Fixed During M1 Swarm Validation
+## 2. All 8 GitHub Actions Workflows (`cbab4953134b2dd12ff9ceaf3686ae269ece9b9e`)
 
-1. **Docker Hub MinIO removal:** `minio/minio` and `minio/mc` returned 404/401 anonymously. Replaced with signed distroless `chainguard/minio` digest + Python `boto3` `infrastructure/storage/init_s3_bucket.py` + `minio-volume-init` ownership step.
-2. **Trivy Action supply-chain tag issue:** `aquasecurity/trivy-action@0.29.0` returned 404; pinned to commit SHA `ed142fd0673e97e23eac54620cfb913e5ce36c25` (`v0.36.0`).
-3. **Node 20 vs Vitest 5:** Upgraded `web.Dockerfile` and CI to `node:22-alpine` (`engines.node >=22.0.0`).
-4. **Redis auth refusal (`ConnectionError`):** `infrastructure/redis/redis.conf` combined `bind 0.0.0.0` + `protected-mode yes` without `requirepass`. Enabled mandatory `--requirepass "$REDIS_PASSWORD"` with in-container empty-password startup guard, `REDISCLI_AUTH` healthcheck, authenticated URLs, and runtime `NOAUTH` verification.
-5. **Celery/Kombu vs `redis-py` incompatibility (caught by live Compose CI!):** `celery==5.7.0` / `kombu==5.7.0` crashed on startup against `redis==5.3.1` with `VersionMismatch: Redis transport requires redis-py versions 6.1.0 or later`. Fixed by aligning `apps/api/pyproject.toml` (`celery[redis]>=5.4,<6`, `redis>=6.4.0,<9`) and `apps/api/requirements.lock` (`redis==6.4.0`, `packaging==26.3`).
-6. **Lowercase HTTP header check:** Uvicorn emits lowercase `x-content-sha256`; fixed `Infrastructure CI` Step 6 to normalize header keys case-insensitively.
-7. **Unused runtime package managers flagged by Trivy:** Stripped `npm`, `npx`, `corepack`, and `yarn` from the `web` runner stage and stripped `setuptools`, `wheel`, `pip`, and `ensurepip` from all 4 Python runtime images after confirming `setuptools` upgraded to `84.2.1` (past `CVE-2025-47273` fix `78.1.1`) and zero runtime imports exist. Zero `.trivyignore` suppression added.
+| Workflow          | Event          | Run ID & Link                                                                    | Conclusion |
+| ----------------- | -------------- | -------------------------------------------------------------------------------- | ---------- |
+| Backend CI        | `push`         | [52924978701](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924978701) | **PASS**   |
+| Backend CI        | `pull_request` | [52924982825](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924982825) | **PASS**   |
+| Frontend CI       | `push`         | [52924978994](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924978994) | **PASS**   |
+| Frontend CI       | `pull_request` | [52924982810](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924982810) | **PASS**   |
+| Infrastructure CI | `push`         | [52924978722](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924978722) | **PASS**   |
+| Infrastructure CI | `pull_request` | [52924982812](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924982812) | **PASS**   |
+| Security CI       | `push`         | [52924978709](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924978709) | **PASS**   |
+| Security CI       | `pull_request` | [52924982808](https://github.com/adwGlitch/vlsi-studio/actions/runs/52924982808) | **PASS**   |
 
-## 3. Known Limitations & Explicitly Deferred (Not Implemented in M1)
+_Infrastructure CI Playwright screenshot artifacts:_ `push` id `18312144730` (`1,044,719` bytes), `pull_request` id `18313412899` (`1,090,579` bytes).
 
-- **No EDA execution engines implemented yet:** Yosys, OpenROAD, OpenLane 2, Icarus Verilog, Verilator, SymbiYosys, KLayout, Magic, and SKY130 PDK flows are registered as metadata boundaries and planned M2–M6 modules only.
-- **Compose `cloud-worker` mode:** Runs `VLSI_REFERENCE_EXECUTION_MODE=restricted_local` in-process (no Docker socket mounted into `cloud-worker`); Docker-isolated execution is verified via the standalone `vlsi-studio/reference-task` container in CI Step 7.
-- **`ContainerManager` end-to-end CI test:** `workers/self-hosted-agent/agent/container_manager.py` is unit-tested and reviewed; CI Step 7 tests equivalent `docker create` flags directly rather than running the full `self-hosted-agent` daemon against the API.
-- **Hardening backlog (tracked for M2 / pre-production):** `/auth/refresh` row-level locking & replay-chain revocation; extending `validate_production_safety()` to `staging`, `s3_use_ssl=False`, `s3_access_key="minioadmin"`, `localhost` CORS/hosts, Redis dev password, and `restricted_local`; authenticating `/api/v1/metrics` and restricting OpenAPI docs in prod; removing `pip_audit`/`pip_api` from `apps/api/requirements.lock` (move to dev lock); adding `cloud-worker` healthcheck; pinning remaining `@v4` action tags in `frontend.yml` and `infrastructure.yml` `upload-artifact`; updating actions to Node 24 when upstream releases land; and waiting for async member/audit/project fetches before capturing `05-settings.png` and `09-mobile-project.png` locally.
+## 3. Earlier M1 Gates Verified
 
-## 4. Commit History Summary (`main..3e19171`)
+- Full 7-service Docker Compose stack (`postgres:16-alpine`, `redis:7.4-alpine` with mandatory `requirepass` + empty-password guard + `NOAUTH` test, distroless `chainguard/minio`, `minio-init`, FastAPI `api` with Alembic & `/health/ready`, Celery `cloud-worker` with `redis==6.4.0`/`kombu==5.7.0`, stripped Next.js `web`).
+- PostgreSQL 16 `trg_design_revisions_immutable` rejects `UPDATE`/`DELETE` on `SEALED` rows; `DELETE /projects/{id}` returns `409`.
+- Hardened Docker-isolated `reference-worker` (`User=10001:10001`, `NetworkMode=none`, `ReadonlyRootfs=true`, `CapDrop=["ALL"]`, `no-new-privileges`, `PidsLimit=64`, `Memory=MemorySwap=256 MiB`, `NanoCpus=500000000`).
+- Trivy `fs` (`vuln,secret,misconfig`) + all 5 image scans (`api`, `worker`, `reference-task`, `self-hosted-agent`, `web`) with zero `.trivyignore` suppression and verified immutable `@sha256:` digests.
 
-- `517a2c6` (`main`, `origin/main`): repository baseline
-- `7c443fd` → `3740bc2`: repository foundation
-- `5229ae5` → `e3eb897`: job orchestration & reference worker
-- `ce61e5d` → `950df63`: self-hosted worker agent
-- `f22c5f3` → `05e5f14`: FastAPI control plane, DB schema, auth, RBAC, storage
-- `9ecacbb` → `3b518a3`: shared TS packages & Next.js 15 dark IDE
-- `8417dc1` → `8d765c4`: architecture docs, ADRs, OpenAPI spec, test suites
-- `8a752a2` → `59d4e27`: npm advisory remediation, Tailwind v4 `@source`, initial Playwright screenshots
-- `e6c85b3` → `dd4f8f8`: CI lockfile regeneration, Chainguard MinIO, Trivy SHA pin, Compose & UI fixes
-- `db88f0f` → `714a997`: patched base digests & Prettier fix
-- `764fc34` → `5bfa0d2`: Node 22 upgrade, `wheel`/`jaraco.context` patch, Compose diagnostics
-- `26c23e4` → `3974ba2`: `ensurepip/_bundled` removal & consolidated Trivy/health diagnostics
-- `ac48542` → `812a151`: Redis password auth, `web` runtime `npm` removal, `setuptools` inspection
-- `76a81c4` → `604b393`: runtime `pip`/`setuptools`/`wheel`/`ensurepip` removal & header fix
-- `9cca94c` → `3e19171`: `redis-py==6.4.0` + `packaging==26.3`, Redis empty-password guard & `NOAUTH` check, `ruff` fix
+## 4. Independent Review Notes & Remaining Known Limitations
 
-## 5. Companion Reports & Evidence
+An independent security & architecture review (`Agent 5`) raised `REQUEST_CHANGES` on the initial patch, flagging H1 (AB-BA deadlock vs `delete_project`), H2 (catch-all `IntegrityError`), M1 (`S3StorageBackend.delete_object` silent failures), M3 (`SELF_HOSTED` org check in `_atomic_claim_job`), M4 (`cancel_job` / `recover_stale_jobs_and_workers` locking), M5 (scalar capture before commit), LOW #1 (`//auth/*` normalization), `auth.py` refresh row lock, and test flakiness risks — **all fixed and verified in `cbab495`**.
 
-- [CHANGELOG.md](CHANGELOG.md)
-- [M1_TEST_REPORT.md](M1_TEST_REPORT.md)
-- [M1_SECURITY_REPORT.md](M1_SECURITY_REPORT.md)
-- [docs/engineering/OPEN_SOURCE_EDA_INVENTORY.md](docs/engineering/OPEN_SOURCE_EDA_INVENTORY.md)
-- Live CI Playwright screenshots artifact: `playwright-e2e-artifacts` (id `18309186457` on run [52914751092](https://github.com/adwGlitch/vlsi-studio/actions/runs/52914751092))
-- Local screenshots: `docs/engineering/screenshots/` (11 PNG files)
+Remaining explicitly deferred items (non-blocking M2 / pre-production backlog; not claimed implemented in M1):
 
-## 6. Next Action (Requires Explicit Human Approval)
+- No real EDA execution engines yet (Yosys, OpenROAD, Icarus, Verilator, SymbiYosys, KLayout, Magic, SKY130 are planned M2–M6 boundaries); no hardware or fabrication claims.
+- Self-hosted worker HTTP endpoints (`apps/api/app/routes/workers.py`) lack a claim fencing token for `W1 → retry → W1` HTTP-level ABA races (inline/Celery path is fenced).
+- `refresh()` now locks `AuthSession` `FOR UPDATE`, but does not yet implement full replay-family revocation or avoid clearing a concurrent winner's cookie.
+- Pre-commit WebSocket emission inside `append_job_event` (post-commit outbox deferred to M2).
+- `upload_revision_file` performs sync storage/DB lock wait inside `async def` (threadpool offloading deferred to M2).
+- `fetchFileContent` and `fetchArtifactContent` in `packages/api-client` bypass `request()` auto-refresh; `logout()` vs in-flight refresh race not yet guarded by generation counter.
+- Compose `cloud-worker` runs `restricted_local` (Docker isolation verified separately in CI Step 7); `explicit target_worker_type="CLOUD"` dispatch is not yet wired to Celery.
+- `validate_production_safety()` extensions (`staging`, `s3_use_ssl=False`, `s3_access_key="minioadmin"`, `localhost` CORS/hosts, Redis dev password, `restricted_local`), `/metrics` auth, prod OpenAPI gating, moving `pip_audit`/`pip_api` to dev lock, pinning remaining `@v4` GitHub Action tags, and `corepack@latest` in `web.Dockerfile` build stages.
+- Automated Codex review receipt on PR #1 currently reflects prior commit `b72bd02`; owner may trigger `@codex review` on `cbab495` / final HEAD if desired.
 
-1. Confirm all 4 CI workflows remain green on the final `develop` HEAD (after this docs commit).
-2. Open and review the PR `develop → main`.
-3. Only after explicit human approval: merge PR into `main`, create annotated tag `v0.1.0-m1`, push the tag, and verify remote state.
-4. Only after `v0.1.0-m1` is tagged: begin **M2**.
+## 5. Commit Progression (`b72bd02` → `cbab495`)
+
+- `57b95d9` → `ef5f9e0`: all 4 Codex findings + Agent 5 review fixes + 26 new regression tests + live PG 16 CI step
+- `464afd6` → `5740478`: separate `nonpg`/`postgres`/`perf` pytest runs + failure summary annotations
+- `16fbd39` → `2f93999`: `pg_stat_activity` diagnostic snapshot
+- `1f6f3e0` → `8f54a04`: full `pg_locks` / `pg_blocking_pids` diagnostic
+- `f50a762` → `beaeb81`: `RUF005` style fix
+- `c602018` → `cbab495`: query `pg_locks` + `pg_blocking_pids` directly in `_wait_for_pg_lock_waiter` (**8/8 CI green**)
