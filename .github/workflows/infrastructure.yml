@@ -32,6 +32,8 @@ jobs:
             exit 1
           fi
           test "$(docker inspect --format='{{.State.ExitCode}}' "$(docker compose ps -a -q minio-init)")" = "0"
+          docker compose exec -T redis sh -c 'REDISCLI_AUTH="" redis-cli --no-auth-warning ping 2>&1 | grep -q NOAUTH'
+          echo "Verified Redis rejects unauthenticated connections with NOAUTH"
           curl -sf http://127.0.0.1:8000/api/v1/health/ready | python3 -c '
           import json, sys
           data = json.load(sys.stdin)
