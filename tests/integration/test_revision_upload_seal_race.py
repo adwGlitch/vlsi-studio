@@ -450,22 +450,27 @@ def pg_env(tmp_path: Path) -> Generator[dict[str, Any], None, None]:
 
 
 def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> tuple[bool, list[str]]:
+    """Wait until a PostgreSQL backend blocks on a design_revisions row lock.
+
+    Uses pg_locks directly (rather than pg_stat_activity.query text, which can be
+    empty or stale under psycopg3 prepared/extended protocol).
+    """
     deadline = time.monotonic() + timeout
     query = text(
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = current_database() "
-        "AND wait_event_type = 'Lock' "
-        "AND state = 'active' "
-        "AND query LIKE '%design_revisions%'"
+        "SELECT count(*) "
+        "FROM pg_locks waiter "
+        "JOIN pg_locks rel_lock ON rel_lock.pid = waiter.pid "
+        "WHERE waiter.granted = false "
+        "AND waiter.locktype IN ('transactionid', 'tuple') "
+        "AND rel_lock.locktype = 'relation' "
+        "AND rel_lock.relation = 'design_revisions'::regclass "
+        "AND rel_lock.mode = 'RowShareLock' "
+        "AND rel_lock.granted = true "
+        "AND coalesce(array_length(pg_blocking_pids(waiter.pid), 1), 0) > 0"
     )
     snap_q = text(
         "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), "
-        "left(query, 240) FROM pg_stat_activity WHERE datname = current_database()"
-    )
-    locks_q = text(
-        "SELECT pid, locktype, coalesce(relation::regclass::text, ''), mode, granted "
-        "FROM pg_locks WHERE pid IN ("
-        "SELECT pid FROM pg_stat_activity WHERE datname = current_database())"
+        "left(query, 160) FROM pg_stat_activity WHERE datname = current_database()"
     )
     with engine.connect() as conn:
         while time.monotonic() < deadline:
@@ -473,10 +478,7 @@ def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> tuple[bool, l
                 return True, []
             time.sleep(0.05)
         rows = [str(tuple(r)) for r in conn.execute(snap_q).all()]
-        locks = [
-            str(tuple(r)) for r in conn.execute(locks_q).all() if not r[4] or r[1] == "relation"
-        ]
-    return False, [*rows, "LOCKS:", *locks[:15]]
+    return False, rows
 
 
 @pytest.mark.postgres
