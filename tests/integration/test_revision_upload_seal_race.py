@@ -459,8 +459,13 @@ def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> tuple[bool, l
         "AND query LIKE '%design_revisions%'"
     )
     snap_q = text(
-        "SELECT pid, state, wait_event_type, wait_event, left(query, 90) "
-        "FROM pg_stat_activity WHERE datname = current_database()"
+        "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), "
+        "left(query, 240) FROM pg_stat_activity WHERE datname = current_database()"
+    )
+    locks_q = text(
+        "SELECT pid, locktype, coalesce(relation::regclass::text, ''), mode, granted "
+        "FROM pg_locks WHERE pid IN ("
+        "SELECT pid FROM pg_stat_activity WHERE datname = current_database())"
     )
     with engine.connect() as conn:
         while time.monotonic() < deadline:
@@ -468,7 +473,10 @@ def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> tuple[bool, l
                 return True, []
             time.sleep(0.05)
         rows = [str(tuple(r)) for r in conn.execute(snap_q).all()]
-    return False, rows
+        locks = [
+            str(tuple(r)) for r in conn.execute(locks_q).all() if not r[4] or r[1] == "relation"
+        ]
+    return False, rows + ["LOCKS:"] + locks[:15]
 
 
 @pytest.mark.postgres
