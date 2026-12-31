@@ -449,7 +449,7 @@ def pg_env(tmp_path: Path) -> Generator[dict[str, Any], None, None]:
         get_settings.cache_clear()
 
 
-def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> bool:
+def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> tuple[bool, list[str]]:
     deadline = time.monotonic() + timeout
     query = text(
         "SELECT count(*) FROM pg_stat_activity "
@@ -458,12 +458,17 @@ def _wait_for_pg_lock_waiter(engine: Any, timeout: float = 3.0) -> bool:
         "AND state = 'active' "
         "AND query LIKE '%design_revisions%'"
     )
+    snap_q = text(
+        "SELECT pid, state, wait_event_type, wait_event, left(query, 90) "
+        "FROM pg_stat_activity WHERE datname = current_database()"
+    )
     with engine.connect() as conn:
         while time.monotonic() < deadline:
             if (conn.execute(query).scalar_one() or 0) > 0:
-                return True
+                return True, []
             time.sleep(0.05)
-    return False
+        rows = [str(tuple(r)) for r in conn.execute(snap_q).all()]
+    return False, rows
 
 
 @pytest.mark.postgres
@@ -510,7 +515,8 @@ def test_pg_upload_blocks_on_seal_lock_then_fails_409(
                 upload_future = pool.submit(run_upload)
                 assert upload_put_done.wait(timeout=5)
 
-                assert _wait_for_pg_lock_waiter(engine, timeout=3.0)
+                ok, snap = _wait_for_pg_lock_waiter(engine, timeout=3.0)
+                assert ok, f"upload_done={upload_future.done()} pg={snap}"
                 assert not upload_future.done()
             finally:
                 release_seal.set()
@@ -562,7 +568,20 @@ def test_pg_seal_blocks_on_upload_lock_then_includes_file(
                 assert upload_locked.wait(timeout=5)
 
                 seal_future = pool.submit(run_seal)
-                assert _wait_for_pg_lock_waiter(engine, timeout=3.0)
+                ok, snap = _wait_for_pg_lock_waiter(engine, timeout=3.0)
+                if not ok:
+                    done = seal_future.done()
+                    extra = (
+                        repr(seal_future.exception())
+                        if done and seal_future.exception() is not None
+                        else (
+                            f"status={seal_future.result().status_code} "
+                            f"body={seal_future.result().text[:120]}"
+                            if done
+                            else "pending"
+                        )
+                    )
+                    raise AssertionError(f"seal_done={done} extra={extra} pg={snap}")
                 assert not seal_future.done()
             finally:
                 release_upload.set()
