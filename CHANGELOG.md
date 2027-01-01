@@ -3,11 +3,11 @@
 All notable changes to **VLSI Studio** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
-## [Unreleased — 0.1.0-m1 Release Candidate] — 2027-01-01
+## [0.1.0-m1] — 2027-01-01
 
 ### Status
 
-**All 11 Codex PR #1 findings resolved and independently audited (`PASS`), with 8/8 GitHub Actions workflows passing on `ea1b282a53464a188d411818adc32c449f00dc40`.** PR #1 remains open and unmerged; release tag `v0.1.0-m1` is **NOT yet created**.
+**Released (`v0.1.0-m1`).** PR #1 was squash-merged into `main` at `49a430c353e31d836c17402f99234600ef684117` and annotated tag `v0.1.0-m1` (`6a01633e769f02d2bb8881ff1f34e96a3b7ff96f`) was published, backed by 8/8 GitHub Actions workflows passing on `ea1b282a53464a188d411818adc32c449f00dc40` and `cfca78a4eb734e1d50998f64fe15aec84edcd201`.
 
 ### Fixed & Hardened (M1 Complete Review Closure — `85d24c8` → `ea1b282`)
 

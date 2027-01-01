@@ -1,15 +1,15 @@
-# VLSI Studio — M1 Release Report (`v0.1.0-m1` Release Candidate)
+# VLSI Studio — M1 Release Report (`v0.1.0-m1`)
 
 **Repository:** https://github.com/adwGlitch/vlsi-studio.git  
-**PR #1 (`develop` → `main`):** https://github.com/adwGlitch/vlsi-studio/pull/1 (`open`, unmerged)  
+**PR #1 (`develop` → `main`):** https://github.com/adwGlitch/vlsi-studio/pull/1 (`MERGED` via squash at `2027-01-01T10:24:16Z`)  
 **Date:** 2027-01-01  
-**Verified Code & Test Commit (`develop`):** `ea1b282a53464a188d411818adc32c449f00dc40` (**8/8 GitHub Actions runs `completed/success`**)  
-**Base (`main` / `origin/main`):** `517a2c612c117057c73cbdc6cbd992a43822d61b`  
-**Release Tag (`v0.1.0-m1`):** **NOT CREATED** (awaiting explicit human approval)  
-**Release Decision:** **HOLD — awaiting owner PR #1 actions (`@codex review`, thread resolution, PR description update) and explicit human merge approval** _(all engineering, independent review, and CI gates PASS on `ea1b282`)_
+**Verified Pre-Merge Code Commit (`develop`):** `ea1b282a53464a188d411818adc32c449f00dc40` (**8/8 GitHub Actions runs `completed/success`**)  
+**Main Squash Merge Commit (`main` / `origin/main`):** `49a430c353e31d836c17402f99234600ef684117`  
+**Release Tag (`v0.1.0-m1`):** **PUBLISHED** (annotated tag `6a01633e769f02d2bb8881ff1f34e96a3b7ff96f` → peeled commit `49a430c353e31d836c17402f99234600ef684117`)  
+**Release Decision:** **RELEASED (`v0.1.0-m1` Git tag published; GitHub Release page remains optional follow-up)**
 
 > [!NOTE]
-> The Markdown-only docs commit updating this report, [M1_TEST_REPORT.md](M1_TEST_REPORT.md), [M1_SECURITY_REPORT.md](M1_SECURITY_REPORT.md), and [CHANGELOG.md](CHANGELOG.md) follows verified code & test commit `ea1b282a53464a188d411818adc32c449f00dc40`, which passed independent re-review (`PASS`) and all 8 GitHub Actions workflows (`Backend CI`, `Frontend CI`, `Infrastructure CI`, `Security CI` across `push` and `pull_request`). PR #1 has **not** been merged, no release tag has been created, and M2 has **not** been started.
+> PR #1 was squash-merged onto `main` at commit `49a430c353e31d836c17402f99234600ef684117` and tagged `v0.1.0-m1`. All pre-merge code & test gates passed on `ea1b282a53464a188d411818adc32c449f00dc40` and final pre-merge docs commit `cfca78a4eb734e1d50998f64fe15aec84edcd201` (both **8/8** GitHub Actions `completed/success`). M2 implementation work has **not** started.
 
 ## 1. All Eleven Codex PR #1 Findings — Final Audit & Closure Status
 
@@ -54,4 +54,4 @@
   - `ReadTimeoutError` after server-side S3 PUT commit leaves `state["put_ok"] = False` without speculative delete; best-effort cleanup failures outside `delete_project` log warnings without durable replay.
   - `worker_upload_artifact` permits 0-byte files and `b"".join(chunks)` has transient 2× memory peak; short M1 `cloud-worker` tasks lack an in-process lease-renewal thread (needed in M2+ for long EDA runs > 120s).
   - `audit_logs` has no PostgreSQL append-only trigger; `/auth/*` rate limiting, `/metrics` authentication, `EventBus` post-commit outbox, `requirements-dev.lock` CI audit + relocating `pip_audit` out of runtime lock, and SHA-pinning remaining `actions/*@v4` tags in `frontend-ci.yml` / `corepack@latest` in `Dockerfile.web` remain pre-production hardening items.
-  - Because the execution environment has no authenticated GitHub token (`gh` / `GITHUB_TOKEN`), the repository owner must post `@codex review` on PR #1, resolve the addressed PR #1 review threads after confirming the fresh Codex review, and update/merge PR #1 when approving `v0.1.0-m1`.
+  - Because no GitHub CLI token (`gh` / `GITHUB_TOKEN`) is configured on the release host, creating the optional GitHub Release UI entry for `v0.1.0-m1` (and opening/merging any post-tag docs PR) remains an owner step on GitHub.
