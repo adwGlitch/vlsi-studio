@@ -202,8 +202,12 @@ def test_stale_claimed_job_recovered_and_reenqueued(
     ("target_worker_type", "expect_enqueue"),
     [
         (None, True),
+        ("", True),
         ("CLOUD", True),
         ("SELF_HOSTED", False),
+        ("cloud", False),
+        (" CLOUD ", False),
+        ("   ", False),
     ],
 )
 def test_stale_running_job_reenqueue_respects_worker_type(
@@ -212,9 +216,20 @@ def test_stale_running_job_reenqueue_respects_worker_type(
     target_worker_type: str | None,
     expect_enqueue: bool,
 ) -> None:
-    _, _, job_id = _seed_job(
-        client, status=JobStatus.RUNNING, target_worker_type=target_worker_type
+    api_target = (
+        target_worker_type if target_worker_type in (None, "CLOUD", "SELF_HOSTED") else None
     )
+    _, _, job_id = _seed_job(client, status=JobStatus.RUNNING, target_worker_type=api_target)
+    if target_worker_type not in (None, "CLOUD", "SELF_HOSTED"):
+        db = get_session_factory()()
+        try:
+            job = db.get(EdaJob, job_id)
+            assert job is not None
+            job.payload_json = {**job.payload_json, "target_worker_type": target_worker_type}
+            db.commit()
+        finally:
+            db.close()
+
     enqueued: list[uuid.UUID] = []
     monkeypatch.setattr(celery_module, "enqueue_reference_job", enqueued.append)
 
@@ -586,5 +601,173 @@ def test_recovery_health_and_metrics_modes(
         assert unavail.json()["status"] == "unavailable"
         assert "secret" not in unavail.text
         assert "password" not in unavail.text
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.integration
+def test_worker_heartbeat_and_event_renew_job_lease(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org_id, _, job_id = _seed_job(
+        client,
+        status=JobStatus.QUEUED,
+        target_worker_type="SELF_HOSTED",
+        timeout_seconds=600,
+    )
+    db = get_session_factory()()
+    try:
+        job = db.get(EdaJob, job_id)
+        assert job is not None
+        job.claimed_at = None
+        job.started_at = None
+        job.lease_expires_at = None
+        db.commit()
+    finally:
+        db.close()
+
+    prov = client.post(
+        "/api/v1/workers/provision",
+        json={"organization_id": str(org_id), "name": "lease-node", "hostname": "lease.local"},
+        headers=CSRF_HEADERS,
+    )
+    assert prov.status_code == 201, prov.text
+    worker_headers = {"X-Worker-Token": prov.json()["worker_token"]}
+
+    claim = client.post("/api/v1/workers/jobs/claim", headers=worker_headers)
+    assert claim.status_code == 200, claim.text
+    assert claim.json()["job"]["id"] == str(job_id)
+
+    start = client.post(
+        f"/api/v1/workers/jobs/{job_id}/status",
+        json={"status": "RUNNING"},
+        headers=worker_headers,
+    )
+    assert start.status_code == 200, start.text
+
+    lease_seconds = get_settings().job_lease_seconds
+
+    def _backdate_lease(seconds_from_now: int) -> None:
+        s = get_session_factory()()
+        try:
+            j = s.get(EdaJob, job_id)
+            assert j is not None
+            j.lease_expires_at = utcnow() + timedelta(seconds=seconds_from_now)
+            s.commit()
+        finally:
+            s.close()
+
+    def _read_lease() -> datetime:
+        s = get_session_factory()()
+        try:
+            j = s.get(EdaJob, job_id)
+            assert j is not None and j.lease_expires_at is not None
+            return j.lease_expires_at
+        finally:
+            s.close()
+
+    # Heartbeat renews lease_expires_at for active jobs owned by the worker.
+    _backdate_lease(5)
+    hb = client.post(
+        "/api/v1/workers/heartbeat",
+        json={"status": "BUSY", "resources_json": {"cpu": 2}},
+        headers=worker_headers,
+    )
+    assert hb.status_code == 200, hb.text
+    hb_lease = _read_lease()
+    hb_aware = hb_lease if hb_lease.tzinfo else hb_lease.replace(tzinfo=UTC)
+    assert (hb_aware - datetime.now(UTC)).total_seconds() > lease_seconds - 15
+
+    # Posting a job log/event also renews lease_expires_at.
+    _backdate_lease(5)
+    ev = client.post(
+        f"/api/v1/workers/jobs/{job_id}/events",
+        json={"event_type": "LOG", "level": "INFO", "message": "still computing"},
+        headers=worker_headers,
+    )
+    assert ev.status_code == 201, ev.text
+    ev_lease = _read_lease()
+    ev_aware = ev_lease if ev_lease.tzinfo else ev_lease.replace(tzinfo=UTC)
+    assert (ev_aware - datetime.now(UTC)).total_seconds() > lease_seconds - 15
+
+    # Recovery must leave the renewed healthy long-running job untouched.
+    enqueued: list[uuid.UUID] = []
+    monkeypatch.setattr(celery_module, "enqueue_reference_job", enqueued.append)
+    summary = celery_module.recover_stale_task()
+    assert summary["jobs_requeued"] == 0
+    assert summary["jobs_timed_out"] == 0
+    assert enqueued == []
+
+    check_db = get_session_factory()()
+    try:
+        final_job = check_db.get(EdaJob, job_id)
+        assert final_job is not None
+        assert final_job.status == JobStatus.RUNNING
+        assert final_job.retry_count == 0
+    finally:
+        check_db.close()
+
+
+@pytest.mark.integration
+def test_storage_cleanup_lock_overlap_and_midrun_lock_loss(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, job_id = _seed_job(client, status=JobStatus.RUNNING, target_worker_type="CLOUD")
+    fake = FakeRedis()
+    _enable_fake_redis(monkeypatch, fake)
+
+    enqueued: list[uuid.UUID] = []
+    cleanup_calls = 0
+
+    def _fail_if_cleanup_called(_db: Any) -> dict[str, int]:
+        nonlocal cleanup_calls
+        cleanup_calls += 1
+        raise AssertionError("Cleanup replay must be skipped while STORAGE_CLEANUP_LOCK_KEY held")
+
+    monkeypatch.setattr(celery_module, "enqueue_reference_job", enqueued.append)
+    monkeypatch.setattr(celery_module, "replay_pending_storage_cleanups", _fail_if_cleanup_called)
+
+    try:
+        # Part A: STORAGE_CLEANUP_LOCK_KEY held -> Tx 1 still recovers job, Tx 2 skipped.
+        assert fake.set(
+            celery_module.STORAGE_CLEANUP_LOCK_KEY, "other-cleanup-owner", nx=True, ex=120
+        )
+        summary = celery_module.recover_stale_task()
+        assert summary["jobs_requeued"] == 1
+        assert enqueued == [job_id]
+        assert cleanup_calls == 0
+        assert fake.store[celery_module.STORAGE_CLEANUP_LOCK_KEY] == "other-cleanup-owner"
+        assert (
+            celery_module._release_recovery_lock(
+                fake, celery_module.STORAGE_CLEANUP_LOCK_KEY, "wrong-cleanup-token"
+            )
+            is False
+        )
+        assert fake.store[celery_module.STORAGE_CLEANUP_LOCK_KEY] == "other-cleanup-owner"
+
+        # Part B: RECOVERY_LOCK_KEY stolen mid-run -> skip heartbeat write and keep new owner.
+        assert (
+            celery_module._release_recovery_lock(
+                fake, celery_module.STORAGE_CLEANUP_LOCK_KEY, "other-cleanup-owner"
+            )
+            is True
+        )
+        fake.store.pop(celery_module.RECOVERY_LAST_RUN_KEY, None)
+
+        def _steal_lock_during_cleanup(_db: Any) -> dict[str, int]:
+            fake.store[celery_module.RECOVERY_LOCK_KEY] = "hijacker-owner-token"
+            return {
+                "cleanups_attempted": 0,
+                "cleanups_completed": 0,
+                "objects_deleted": 0,
+                "objects_failed": 0,
+            }
+
+        monkeypatch.setattr(
+            celery_module, "replay_pending_storage_cleanups", _steal_lock_during_cleanup
+        )
+        celery_module.recover_stale_task()
+        assert celery_module.RECOVERY_LAST_RUN_KEY not in fake.store
+        assert fake.store[celery_module.RECOVERY_LOCK_KEY] == "hijacker-owner-token"
     finally:
         get_settings.cache_clear()

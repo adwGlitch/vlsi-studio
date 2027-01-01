@@ -37,6 +37,7 @@ from app.models import (
     WorkerStatus,
     WorkerType,
 )
+from app.security.passwords import hash_token
 from app.services.job_service import (
     claim_next_job,
     execute_reference_job_inline,
@@ -733,4 +734,242 @@ def test_postgres_concurrent_claim_vs_inline_execution(tmp_path: Path) -> None:
             check_db.close()
     finally:
         set_storage_override(None)
+        engine.dispose()
+
+
+def _create_cloud_worker(db: Any, name: str = "cloud-node-1") -> uuid.UUID:
+    worker = Worker(
+        organization_id=None,
+        name=name,
+        hostname=f"{name}.internal",
+        worker_type=WorkerType.CLOUD,
+        status=WorkerStatus.ONLINE,
+        api_key_hash=hash_token(f"wk_cloud_{uuid.uuid4().hex}"),
+    )
+    db.add(worker)
+    db.commit()
+    return worker.id
+
+
+@pytest.mark.integration
+def test_concurrent_cloud_and_self_hosted_worker_claims_unpinned_once(
+    client: TestClient,
+) -> None:
+    job_id, [sh_worker_id] = _seed_project_and_job(client, target_worker_type=None)
+    session_factory = get_session_factory()
+    setup_db = session_factory()
+    try:
+        cloud_worker_id = _create_cloud_worker(setup_db, "cloud-race-1")
+    finally:
+        setup_db.close()
+
+    barrier = threading.Barrier(2)
+
+    def _claim(wid: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID | None]:
+        db = session_factory()
+        try:
+            worker = db.get(Worker, wid)
+            assert worker is not None
+            # Release SQLite DEFERRED read snapshot before the barrier.
+            db.expunge(worker)
+            db.rollback()
+            barrier.wait(timeout=5)
+            claimed = claim_next_job(db, worker)
+            db.commit()
+            return wid, (claimed.id if claimed is not None else None)
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(_claim, [cloud_worker_id, sh_worker_id]))
+
+    winners = [(wid, jid) for wid, jid in outcomes if jid is not None]
+    assert len(winners) == 1
+    winner_id, claimed_job_id = winners[0]
+    assert claimed_job_id == job_id
+    assert [jid for _, jid in outcomes].count(None) == 1
+
+    ev_types = [e.event_type for e in _job_events(job_id)]
+    assert ev_types.count(JobEventType.CLAIMED) == 1
+
+    verify_db = session_factory()
+    try:
+        job = verify_db.get(EdaJob, job_id)
+        assert job is not None
+        assert job.status == JobStatus.CLAIMED
+        assert job.worker_id == winner_id
+    finally:
+        verify_db.close()
+
+
+@pytest.mark.integration
+def test_cloud_pinned_job_excluded_from_self_hosted_worker_and_claimed_by_cloud(
+    client: TestClient,
+) -> None:
+    job_id, [sh_worker_id] = _seed_project_and_job(client, target_worker_type="CLOUD")
+    session_factory = get_session_factory()
+    setup_db = session_factory()
+    try:
+        cloud_worker_id = _create_cloud_worker(setup_db, "cloud-pinned-1")
+    finally:
+        setup_db.close()
+
+    # Self-hosted worker polling first must not claim a CLOUD-pinned job.
+    sh_db = session_factory()
+    try:
+        sh_worker = sh_db.get(Worker, sh_worker_id)
+        assert sh_worker is not None
+        assert claim_next_job(sh_db, sh_worker) is None
+        sh_db.commit()
+    finally:
+        sh_db.close()
+
+    assert _job_events(job_id)[0].event_type == JobEventType.QUEUED
+    assert len(_job_events(job_id)) == 1
+
+    # Cloud worker claims the job cleanly.
+    cloud_db = session_factory()
+    try:
+        cloud_worker = cloud_db.get(Worker, cloud_worker_id)
+        assert cloud_worker is not None
+        claimed = claim_next_job(cloud_db, cloud_worker)
+        assert claimed is not None
+        assert claimed.id == job_id
+        assert claimed.status == JobStatus.CLAIMED
+        assert claimed.worker_id == cloud_worker_id
+        cloud_db.commit()
+    finally:
+        cloud_db.close()
+
+    # Subsequent poll by self-hosted worker still sees nothing.
+    sh_db2 = session_factory()
+    try:
+        sh_worker2 = sh_db2.get(Worker, sh_worker_id)
+        assert sh_worker2 is not None
+        assert claim_next_job(sh_db2, sh_worker2) is None
+    finally:
+        sh_db2.close()
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_cloud_vs_self_hosted_claim() -> None:
+    pg_url = os.environ.get("VLSI_TEST_POSTGRES_URL")
+    if not pg_url:
+        pytest.skip("VLSI_TEST_POSTGRES_URL is not set")
+
+    engine = build_engine(pg_url)
+    Base.metadata.create_all(bind=engine)
+    session_factory = sessionmaker(
+        bind=engine, autocommit=False, autoflush=False, expire_on_commit=False
+    )
+
+    suffix = uuid.uuid4().hex[:8]
+    db = session_factory()
+    try:
+        user = User(
+            email=f"pg-cloud-sh-{suffix}@vlsi.example.com",
+            full_name="PG Cloud vs SH",
+            password_hash="not-used-in-service-test",
+        )
+        db.add(user)
+        db.flush()
+        org = Organization(name=f"PG CSH {suffix}", slug=f"pg-csh-{suffix}", created_by=user.id)
+        db.add(org)
+        db.flush()
+        db.add(OrganizationMember(organization_id=org.id, user_id=user.id, role=Role.OWNER))
+        project = Project(
+            organization_id=org.id,
+            name=f"PG CSH Chip {suffix}",
+            slug=f"pg-csh-chip-{suffix}",
+            created_by=user.id,
+        )
+        db.add(project)
+        db.flush()
+        revision = DesignRevision(
+            project_id=project.id,
+            revision_number=1,
+            label="pg-csh-r1",
+            status=RevisionStatus.SEALED,
+            manifest_hash="0" * 64,
+            manifest_json={"files": []},
+            created_by=user.id,
+        )
+        db.add(revision)
+        db.flush()
+        cloud_worker = Worker(
+            organization_id=None,
+            name=f"pg-cloud-{suffix}",
+            hostname="pg-cloud.internal",
+            worker_type=WorkerType.CLOUD,
+            status=WorkerStatus.ONLINE,
+            api_key_hash=hash_token(f"wk_pg_cloud_{suffix}"),
+        )
+        sh_worker = Worker(
+            organization_id=org.id,
+            name=f"pg-sh-{suffix}",
+            hostname="pg-sh.local",
+            worker_type=WorkerType.SELF_HOSTED,
+            status=WorkerStatus.ONLINE,
+            api_key_hash=hash_token(f"wk_pg_sh_{suffix}"),
+        )
+        db.add_all([cloud_worker, sh_worker])
+        db.flush()
+        job, _ = submit_job(
+            db,
+            project=project,
+            revision=revision,
+            user_id=user.id,
+            job_type=JobType.REFERENCE,
+            target_worker_type=None,
+        )
+        db.commit()
+        job_id = job.id
+        worker_ids = [cloud_worker.id, sh_worker.id]
+    finally:
+        db.close()
+
+    barrier = threading.Barrier(2)
+
+    def _claim(wid: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID | None]:
+        s = session_factory()
+        try:
+            w = s.get(Worker, wid)
+            assert w is not None
+            barrier.wait(timeout=5)
+            claimed = claim_next_job(s, w)
+            s.commit()
+            return wid, (claimed.id if claimed is not None else None)
+        finally:
+            s.close()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(_claim, worker_ids))
+
+        winners = [(wid, jid) for wid, jid in outcomes if jid is not None]
+        assert len(winners) == 1
+        winner_id, claimed_job_id = winners[0]
+        assert claimed_job_id == job_id
+        assert [jid for _, jid in outcomes].count(None) == 1
+
+        check_db = session_factory()
+        try:
+            final_job = check_db.get(EdaJob, job_id)
+            assert final_job is not None
+            assert final_job.status == JobStatus.CLAIMED
+            assert final_job.worker_id == winner_id
+            claimed_events = (
+                check_db.execute(
+                    select(JobEvent).where(
+                        JobEvent.job_id == job_id,
+                        JobEvent.event_type == JobEventType.CLAIMED,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(claimed_events) == 1
+        finally:
+            check_db.close()
+    finally:
         engine.dispose()

@@ -819,3 +819,243 @@ def test_pg_upload_vs_delete_project_upload_wins_cleans_blob(
             assert completed[0].details_json["deleted_count"] == 1
         finally:
             db.close()
+
+
+@pytest.mark.integration
+def test_silent_delete_object_false_does_not_mask_409(
+    isolated_env: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = TrackingStorageBackend(tmp_path / "tracked_storage")
+    set_storage_override(storage)
+    app = isolated_env["app"]
+
+    with TestClient(app) as client:  # type: ignore[arg-type]
+        _, _, rev_id = _create_project_and_revision(client)
+
+        def seal_and_silent_delete_false(_key: str) -> None:
+            storage.on_put_bytes = None
+            monkeypatch.setattr(storage, "delete_object", lambda _k: False)
+            with _clone_client(app, client) as sealer:
+                seal_res = sealer.post(f"/api/v1/revisions/{rev_id}/seal", headers=CSRF_HEADERS)
+                assert seal_res.status_code == 200
+
+        storage.on_put_bytes = seal_and_silent_delete_false
+        res = _upload(client, rev_id, "rtl/silent_false.sv", b"module sf; endmodule\n")
+        assert res.status_code == 409
+        assert res.json()["error"]["code"] == "REVISION_IMMUTABLE"
+
+
+@pytest.mark.postgres
+def test_pg_concurrent_duplicate_upload_only_race(pg_env: dict[str, Any]) -> None:
+    app = pg_env["app"]
+    storage: TrackingStorageBackend = pg_env["storage"]
+
+    with TestClient(app) as client:
+        _, _, rev_id = _create_project_and_revision(client)
+        barrier = threading.Barrier(2)
+
+        def run_dup(idx: int) -> tuple[int, str | None]:
+            with _clone_client(app, client) as c:
+                barrier.wait(timeout=10)
+                res = _upload(c, rev_id, "rtl/dup_only.sv", f"module d_{idx}; endmodule\n".encode())
+                code = res.json()["error"]["code"] if res.status_code != 201 else None
+                return res.status_code, code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(run_dup, range(2)))
+
+        statuses = sorted(status for status, _ in results)
+        assert statuses == [201, 409], results
+        err_codes = [code for status, code in results if status == 409]
+        assert err_codes == ["DUPLICATE_FILE_PATH"]
+        assert len(storage.put_keys) == 2
+        assert len(storage.deleted_keys) == 1
+        assert len(storage.live_keys) == 1
+        assert storage.disk_file_count() == 1
+
+        db = get_session_factory()()
+        try:
+            rows = (
+                db.execute(select(SourceFile).where(SourceFile.revision_id == uuid.UUID(rev_id)))
+                .scalars()
+                .all()
+            )
+            assert len(rows) == 1
+            assert rows[0].relative_path == "rtl/dup_only.sv"
+            assert {rows[0].storage_key} == storage.live_keys
+        finally:
+            db.close()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("case", "expected_status"),
+    [
+        ("source_file_dup", 409),
+        ("unrelated_unique", 500),
+    ],
+)
+def test_pg_db_unique_violation_after_put_bytes_constraint_classification(
+    pg_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_status: int,
+) -> None:
+    app = pg_env["app"]
+    storage: TrackingStorageBackend = pg_env["storage"]
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        _, project_id, rev_id = _create_project_and_revision(client)
+        orig_audit = files_route.record_audit_log
+        injected = False
+
+        def inject_unique_row(db: Session, **kwargs: Any) -> Any:
+            nonlocal injected
+            if kwargs.get("action") == "file.upload" and not injected:
+                injected = True
+                # autoflush=False: raw SQL row commits into the open tx before ORM sf flushes,
+                # triggering a genuine psycopg3 UniqueViolation (sqlstate 23505) on db.commit().
+                if case == "source_file_dup":
+                    rel_path = "rtl/pg_unique.sv"
+                    key = f"orgs/dup/{uuid.uuid4().hex}"
+                else:
+                    rel_path = "rtl/other_path.sv"
+                    key = storage.put_keys[0]
+                db.execute(
+                    text(
+                        "INSERT INTO source_files "
+                        "(id, revision_id, project_id, relative_path, file_kind, content_type, "
+                        "size_bytes, sha256_hash, storage_bucket, storage_key, uploaded_by, "
+                        "created_at) "
+                        "VALUES (:id, :rev_id, :proj_id, :rel_path, 'rtl', 'text/plain', "
+                        "1, :sha, 'local', :key, :uid, now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "rev_id": uuid.UUID(rev_id),
+                        "proj_id": uuid.UUID(project_id),
+                        "rel_path": rel_path,
+                        "sha": "0" * 64,
+                        "key": key,
+                        "uid": kwargs["actor_user_id"],
+                    },
+                )
+            return orig_audit(db, **kwargs)
+
+        monkeypatch.setattr(files_route, "record_audit_log", inject_unique_row)
+        res = _upload(client, rev_id, "rtl/pg_unique.sv", b"module pgu; endmodule\n")
+
+        assert injected is True
+        assert res.status_code == expected_status, res.text
+        if expected_status == 409:
+            assert res.json()["error"]["code"] == "DUPLICATE_FILE_PATH"
+        else:
+            assert "DUPLICATE_FILE_PATH" not in res.text
+        assert len(storage.put_keys) == 1
+        assert storage.deleted_keys == storage.put_keys
+        assert storage.disk_file_count() == 0
+
+
+@pytest.mark.postgres
+def test_pg_seal_vs_delete_project_seal_wins_409(
+    pg_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = pg_env["app"]
+    engine = pg_env["engine"]
+    storage: TrackingStorageBackend = pg_env["storage"]
+
+    with TestClient(app) as client:
+        _, project_id, rev_id = _create_project_and_revision(client)
+        up = _upload(client, rev_id, "rtl/keep_sealed.sv", b"module ks; endmodule\n")
+        assert up.status_code == 201, up.text
+
+        seal_locked = threading.Event()
+        release_seal = threading.Event()
+        orig_compute = revisions_route._compute_manifest
+
+        def paused_compute(db: Session, rev: DesignRevision) -> tuple[dict[str, object], str]:
+            if str(rev.id) == rev_id:
+                seal_locked.set()
+                assert release_seal.wait(timeout=10)
+            return orig_compute(db, rev)
+
+        monkeypatch.setattr(revisions_route, "_compute_manifest", paused_compute)
+
+        def run_seal() -> Any:
+            with _clone_client(app, client) as c:
+                return c.post(f"/api/v1/revisions/{rev_id}/seal", headers=CSRF_HEADERS)
+
+        def run_delete() -> Any:
+            with _clone_client(app, client) as c:
+                return c.delete(f"/api/v1/projects/{project_id}", headers=CSRF_HEADERS)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            seal_future = pool.submit(run_seal)
+            try:
+                assert seal_locked.wait(timeout=5)
+                delete_future = pool.submit(run_delete)
+                ok, snap = _wait_for_pg_relation_lock_waiter(engine, "projects", timeout=3.0)
+                assert ok, f"delete_done={delete_future.done()} pg={snap}"
+                assert not delete_future.done()
+            finally:
+                release_seal.set()
+            seal_res = seal_future.result(timeout=10)
+            delete_res = delete_future.result(timeout=10)
+
+        assert seal_res.status_code == 200, seal_res.text
+        assert delete_res.status_code == 409, delete_res.text
+        assert delete_res.json()["error"]["code"] == "PROJECT_HAS_IMMUTABLE_HISTORY"
+        db_files = _assert_manifest_matches_db(rev_id, storage)
+        assert [sf.relative_path for sf in db_files] == ["rtl/keep_sealed.sv"]
+
+
+@pytest.mark.postgres
+def test_pg_seal_vs_delete_project_delete_wins_404(
+    pg_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = pg_env["app"]
+    engine = pg_env["engine"]
+    storage: TrackingStorageBackend = pg_env["storage"]
+
+    with TestClient(app) as client:
+        _, project_id, rev_id = _create_project_and_revision(client)
+        up = _upload(client, rev_id, "rtl/gone.sv", b"module gone; endmodule\n")
+        assert up.status_code == 201, up.text
+
+        delete_locked = threading.Event()
+        release_delete = threading.Event()
+        orig_audit = projects_route.record_audit_log
+
+        def paused_delete_audit(db: Session, **kwargs: Any) -> Any:
+            if kwargs.get("action") == "project.delete":
+                delete_locked.set()
+                assert release_delete.wait(timeout=10)
+            return orig_audit(db, **kwargs)
+
+        monkeypatch.setattr(projects_route, "record_audit_log", paused_delete_audit)
+
+        def run_delete() -> Any:
+            with _clone_client(app, client) as c:
+                return c.delete(f"/api/v1/projects/{project_id}", headers=CSRF_HEADERS)
+
+        def run_seal() -> Any:
+            with _clone_client(app, client) as c:
+                return c.post(f"/api/v1/revisions/{rev_id}/seal", headers=CSRF_HEADERS)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            delete_future = pool.submit(run_delete)
+            try:
+                assert delete_locked.wait(timeout=5)
+                seal_future = pool.submit(run_seal)
+                ok, snap = _wait_for_pg_relation_lock_waiter(engine, "projects", timeout=3.0)
+                assert ok, f"seal_done={seal_future.done()} pg={snap}"
+                assert not seal_future.done()
+            finally:
+                release_delete.set()
+            delete_res = delete_future.result(timeout=10)
+            seal_res = seal_future.result(timeout=10)
+
+        assert delete_res.status_code == 204, delete_res.text
+        assert seal_res.status_code == 404, seal_res.text
+        assert storage.live_keys == set()
+        assert storage.disk_file_count() == 0

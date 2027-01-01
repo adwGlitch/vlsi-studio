@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -50,6 +51,7 @@ from app.services.job_service import (
     _lock_job,
     append_job_event,
     claim_next_job,
+    is_cloud_dispatch_target,
     recover_stale_jobs_and_workers,
     store_job_artifact,
     transition_job_status,
@@ -169,11 +171,24 @@ def worker_heartbeat(
     worker: Worker = Depends(get_authenticated_worker),
     db: Session = Depends(get_db),
 ) -> WorkerResponse:
+    now = utcnow()
     worker.status = body.status
     worker.resources_json = body.resources_json
     if body.capabilities_json is not None:
         worker.capabilities_json = body.capabilities_json
-    worker.last_heartbeat_at = utcnow()
+    worker.last_heartbeat_at = now
+    db.execute(
+        update(EdaJob)
+        .where(
+            EdaJob.worker_id == worker.id,
+            EdaJob.status.in_((JobStatus.CLAIMED, JobStatus.RUNNING)),
+        )
+        .values(
+            lease_expires_at=now + timedelta(seconds=get_settings().job_lease_seconds),
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
     db.refresh(worker)
     emit_worker_ws_event(
@@ -274,6 +289,8 @@ def worker_post_event(
         payload=body.payload_json,
         worker_id=worker_id,
     )
+    if job.status in (JobStatus.CLAIMED, JobStatus.RUNNING):
+        job.lease_expires_at = utcnow() + timedelta(seconds=get_settings().job_lease_seconds)
     db.commit()
     db.refresh(ev)
     return JobEventResponse.model_validate(ev)
@@ -431,6 +448,6 @@ def trigger_recovery(
                 if isinstance(row.payload_json, dict)
                 else None
             )
-            if desired_type is None or desired_type == "" or desired_type == "CLOUD":
+            if is_cloud_dispatch_target(desired_type):
                 enqueue_reference_job(jid)
     return summary
