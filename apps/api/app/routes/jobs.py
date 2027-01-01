@@ -35,6 +35,7 @@ from app.services.audit import record_audit_log
 from app.services.celery_app import enqueue_reference_job
 from app.services.job_service import (
     execute_reference_job_inline,
+    is_cloud_dispatch_target,
     submit_job,
     transition_job_status,
 )
@@ -97,10 +98,11 @@ def create_job(
     db.commit()
     db.refresh(job)
 
-    if settings.celery_task_always_eager and body.target_worker_type is None:
-        job = execute_reference_job_inline(db, job.id)
-    elif body.target_worker_type is None:
-        enqueue_reference_job(job.id)
+    if is_cloud_dispatch_target(body.target_worker_type):
+        if settings.celery_task_always_eager:
+            job = execute_reference_job_inline(db, job.id)
+        else:
+            enqueue_reference_job(job.id)
     db.refresh(job)
     return JobResponse.model_validate(job)
 

@@ -189,6 +189,23 @@ def _lock_job(db: Session, job_id: uuid.UUID) -> EdaJob | None:
     return db.execute(query).scalar_one_or_none()
 
 
+def is_cloud_dispatch_target(target_worker_type: object) -> bool:
+    """Return True when a job target should be dispatched to the cloud Celery queue.
+
+    Matches unpinned values (``None``, ``""``) and explicit ``WorkerType.CLOUD``
+    (or its canonical ``"CLOUD"`` string), aligned with
+    ``_target_worker_type_clause(WorkerType.CLOUD)``.
+    """
+    if target_worker_type is None:
+        return True
+    if isinstance(target_worker_type, WorkerType):
+        return target_worker_type == WorkerType.CLOUD
+    return isinstance(target_worker_type, str) and target_worker_type in (
+        "",
+        WorkerType.CLOUD.value,
+    )
+
+
 def _target_worker_type_clause(expected_worker_type: WorkerType) -> Any:
     """SQL predicate matching unpinned jobs or jobs pinned to expected_worker_type.
 

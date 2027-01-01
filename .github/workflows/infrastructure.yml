@@ -119,6 +119,34 @@ jobs:
               except urllib.error.HTTPError as exc:
                   assert exc.code == 409, f"Expected 409, got {exc.code}"
 
+              def wait_job(jid, timeout_s=60):
+                  deadline = time.time() + timeout_s
+                  job = {}
+                  while time.time() < deadline:
+                      _, _, jraw = req("GET", f"/jobs/{jid}")
+                      job = json.loads(jraw)
+                      if job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
+                          break
+                      time.sleep(1)
+                  return job
+
+              def verify_report_artifact(jid):
+                  _, _, arts_raw = req("GET", f"/jobs/{jid}/artifacts")
+                  arts = json.loads(arts_raw)
+                  assert len(arts) == 1, arts
+                  art = arts[0]
+                  assert art["name"] == "reference-report.json", art
+                  _, dl_hdrs, dl_bytes = req("GET", f"/artifacts/{art['id']}/download")
+                  dl_sha = hashlib.sha256(dl_bytes).hexdigest()
+                  assert dl_sha == art["sha256_hash"], (dl_sha, art["sha256_hash"])
+                  assert dl_hdrs.get("x-content-sha256") == art["sha256_hash"], dl_hdrs
+                  report = json.loads(dl_bytes.decode("utf-8"))
+                  assert report["task"] == "manifest_digest", report
+                  assert report["file_count"] == 1, report
+                  assert report["files"][0]["integrity_verified"] is True, report
+                  return dl_sha
+
+              # 1) Unpinned job preserves cloud execution behavior
               st, _, job_raw = req("POST", "/jobs", {
                   "project_id": project_id,
                   "revision_id": revision_id,
@@ -127,24 +155,54 @@ jobs:
               })
               assert st == 201, st
               job_id = json.loads(job_raw)["id"]
+              job = wait_job(job_id)
+              assert job.get("status") == "SUCCESS", f"Unpinned Celery job failed: {job}"
+              unpinned_sha = verify_report_artifact(job_id)
 
-              deadline = time.time() + 60
-              job = {}
-              while time.time() < deadline:
-                  _, _, jraw = req("GET", f"/jobs/{job_id}")
-                  job = json.loads(jraw)
-                  if job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
-                      break
-                  time.sleep(1)
-              assert job.get("status") == "SUCCESS", f"Celery job failed: {job}"
+              # 2) Explicit CLOUD-pinned job reaches RUNNING (STARTED event) and produces artifact
+              st, _, cloud_raw = req("POST", "/jobs", {
+                  "project_id": project_id,
+                  "revision_id": revision_id,
+                  "job_type": "REFERENCE",
+                  "target_worker_type": "CLOUD",
+                  "config_json": {"task_name": "manifest_digest"},
+              })
+              assert st == 201, st
+              cloud_job_id = json.loads(cloud_raw)["id"]
+              cloud_job = wait_job(cloud_job_id)
+              assert cloud_job.get("status") == "SUCCESS", f"CLOUD job failed: {cloud_job}"
+              _, _, ev_raw = req("GET", f"/jobs/{cloud_job_id}/events")
+              ev_types = [e["event_type"] for e in json.loads(ev_raw)]
+              assert "STARTED" in ev_types, ev_types
+              assert "COMPLETED" in ev_types, ev_types
+              cloud_sha = verify_report_artifact(cloud_job_id)
 
-              _, _, arts_raw = req("GET", f"/jobs/{job_id}/artifacts")
-              art = json.loads(arts_raw)[0]
-              _, dl_hdrs, dl_bytes = req("GET", f"/artifacts/{art['id']}/download")
-              dl_sha = hashlib.sha256(dl_bytes).hexdigest()
-              assert dl_sha == art["sha256_hash"], (dl_sha, art["sha256_hash"])
-              assert dl_hdrs.get("x-content-sha256") == art["sha256_hash"], dl_hdrs
-              print(f"Celery + Redis + PostgreSQL + MinIO E2E PASSED (job={job_id}, sha256={dl_sha})")
+              # 3) Explicit SELF_HOSTED job is NOT consumed by cloud-worker
+              st, _, sh_raw = req("POST", "/jobs", {
+                  "project_id": project_id,
+                  "revision_id": revision_id,
+                  "job_type": "REFERENCE",
+                  "target_worker_type": "SELF_HOSTED",
+                  "config_json": {"task_name": "manifest_digest"},
+              })
+              assert st == 201, st
+              sh_job_id = json.loads(sh_raw)["id"]
+              check_until = time.time() + 12
+              while time.time() < check_until:
+                  _, _, sh_poll_raw = req("GET", f"/jobs/{sh_job_id}")
+                  sh_job = json.loads(sh_poll_raw)
+                  assert sh_job["status"] == "QUEUED", f"cloud-worker consumed SELF_HOSTED job: {sh_job}"
+                  assert sh_job["worker_id"] is None, sh_job
+                  time.sleep(2)
+              st, _, cancel_raw = req("POST", f"/jobs/{sh_job_id}/cancel")
+              assert st == 200, st
+              assert json.loads(cancel_raw)["status"] == "CANCELLED"
+
+              print(
+                  f"Celery + Redis + PostgreSQL + MinIO E2E PASSED "
+                  f"(unpinned={job_id}:{unpinned_sha}, cloud={cloud_job_id}:{cloud_sha}, "
+                  f"self_hosted_isolated={sh_job_id})"
+              )
           except Exception as exc:
               msg = " ".join(traceback.format_exc().splitlines()[-4:])[:500]
               print(f"::error title=step6-pipeline-error::{msg}")
@@ -319,42 +377,67 @@ jobs:
               _, _, sealed_raw = req("POST", f"/revisions/{revision_id}/seal")
               assert json.loads(sealed_raw)["status"] == "SEALED"
 
-              stale_job_id = api_exec(
-                  "import sys, uuid; from datetime import timedelta; "
-                  "from app.database import get_session_factory, utcnow; "
-                  "from app.models import DesignRevision, EdaJob, JobStatus, JobType, Project; "
-                  "db = get_session_factory()(); "
-                  "rev = db.get(DesignRevision, uuid.UUID(sys.argv[1])); "
-                  "proj = db.get(Project, rev.project_id); "
-                  "now = utcnow(); "
-                  "job = EdaJob("
-                  "organization_id=proj.organization_id, project_id=proj.id, revision_id=rev.id, "
-                  "submitted_by=rev.created_by, worker_id=None, job_type=JobType.REFERENCE, "
-                  "status=JobStatus.RUNNING, "
-                  "payload_json={'revision_label': rev.label, 'manifest_hash': rev.manifest_hash, 'target_worker_type': None}, "
-                  "config_json={'task_name': 'manifest_digest'}, "
-                  "retry_count=0, max_retries=2, timeout_seconds=300, "
-                  "queued_at=now - timedelta(seconds=25), "
-                  "claimed_at=now - timedelta(seconds=20), "
-                  "started_at=now - timedelta(seconds=20), "
-                  "lease_expires_at=now - timedelta(seconds=10)); "
-                  "db.add(job); db.commit(); print(job.id)",
-                  revision_id,
-              )
+              def seed_stale_job(target_worker_type):
+                  code = "\n".join([
+                      "import sys, uuid",
+                      "from datetime import timedelta",
+                      "from app.database import get_session_factory, utcnow",
+                      "from app.models import DesignRevision, EdaJob, JobStatus, JobType, Project",
+                      "rev_id = uuid.UUID(sys.argv[1])",
+                      "target = None if sys.argv[2] == 'NONE' else sys.argv[2]",
+                      "db = get_session_factory()()",
+                      "rev = db.get(DesignRevision, rev_id)",
+                      "proj = db.get(Project, rev.project_id)",
+                      "now = utcnow()",
+                      "job = EdaJob(",
+                      "    organization_id=proj.organization_id,",
+                      "    project_id=proj.id,",
+                      "    revision_id=rev.id,",
+                      "    submitted_by=rev.created_by,",
+                      "    worker_id=None,",
+                      "    job_type=JobType.REFERENCE,",
+                      "    status=JobStatus.RUNNING,",
+                      "    payload_json={",
+                      "        'revision_label': rev.label,",
+                      "        'manifest_hash': rev.manifest_hash,",
+                      "        'target_worker_type': target,",
+                      "    },",
+                      "    config_json={'task_name': 'manifest_digest'},",
+                      "    retry_count=0,",
+                      "    max_retries=2,",
+                      "    timeout_seconds=300,",
+                      "    queued_at=now - timedelta(seconds=25),",
+                      "    claimed_at=now - timedelta(seconds=20),",
+                      "    started_at=now - timedelta(seconds=20),",
+                      "    lease_expires_at=now - timedelta(seconds=10),",
+                      ")",
+                      "db.add(job)",
+                      "db.commit()",
+                      "print(job.id)",
+                  ])
+                  return api_exec(code, revision_id, target_worker_type)
 
-              # Wait for celery-beat + cloud-worker to recover, re-enqueue, and execute without calling /workers/recover
+              cloud_stale_id = seed_stale_job("CLOUD")
+              sh_stale_id = seed_stale_job("SELF_HOSTED")
+
+              # Wait for celery-beat + cloud-worker to recover and execute the CLOUD-pinned job
               deadline = time.time() + 75
-              job = {}
+              cloud_job = {}
               while time.time() < deadline:
-                  _, _, jraw = req("GET", f"/jobs/{stale_job_id}")
-                  job = json.loads(jraw)
-                  if job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
+                  _, _, jraw = req("GET", f"/jobs/{cloud_stale_id}")
+                  cloud_job = json.loads(jraw)
+                  if cloud_job["status"] in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED"):
                       break
                   time.sleep(1)
-              assert job.get("status") == "SUCCESS", f"Auto-recovery did not complete job: {job}"
-              assert job.get("retry_count") == 1, f"Expected retry_count=1, got: {job}"
+              assert cloud_job.get("status") == "SUCCESS", f"Auto-recovery did not complete CLOUD job: {cloud_job}"
+              assert cloud_job.get("retry_count") == 1, f"Expected retry_count=1, got: {cloud_job}"
 
-              _, _, arts_raw = req("GET", f"/jobs/{stale_job_id}/artifacts")
+              _, _, ev_raw = req("GET", f"/jobs/{cloud_stale_id}/events")
+              ev_types = [e["event_type"] for e in json.loads(ev_raw)]
+              assert "STARTED" in ev_types, ev_types
+              assert "COMPLETED" in ev_types, ev_types
+
+              _, _, arts_raw = req("GET", f"/jobs/{cloud_stale_id}/artifacts")
               arts = json.loads(arts_raw)
               assert len(arts) == 1, arts
               art = arts[0]
@@ -363,14 +446,72 @@ jobs:
               assert dl_sha == art["sha256_hash"], (dl_sha, art["sha256_hash"])
               assert dl_hdrs.get("x-content-sha256") == art["sha256_hash"], dl_hdrs
 
+              # Verify SELF_HOSTED stale job was requeued and NOT picked up by cloud-worker
+              sh_deadline = time.time() + 30
+              sh_job = {}
+              while time.time() < sh_deadline:
+                  _, _, sraw = req("GET", f"/jobs/{sh_stale_id}")
+                  sh_job = json.loads(sraw)
+                  if sh_job["status"] == "QUEUED" and sh_job["retry_count"] == 1:
+                      break
+                  time.sleep(1)
+              assert sh_job.get("status") == "QUEUED", f"Expected SELF_HOSTED requeued: {sh_job}"
+              assert sh_job.get("retry_count") == 1, sh_job
+              assert sh_job.get("worker_id") is None, sh_job
+
+              hold_until = time.time() + 12
+              while time.time() < hold_until:
+                  _, _, sraw = req("GET", f"/jobs/{sh_stale_id}")
+                  sh_job = json.loads(sraw)
+                  assert sh_job["status"] == "QUEUED", f"cloud-worker executed recovered SELF_HOSTED job: {sh_job}"
+                  assert sh_job["worker_id"] is None, sh_job
+                  time.sleep(2)
+              st, _, cancel_raw = req("POST", f"/jobs/{sh_stale_id}/cancel")
+              assert st == 200, st
+              assert json.loads(cancel_raw)["status"] == "CANCELLED"
+
               _, _, rec_health_raw = req("GET", "/health/recovery")
               rec_health = json.loads(rec_health_raw)
               assert rec_health["status"] == "ok", rec_health
               assert rec_health["last_run_at"], rec_health
+              last_run_before = rec_health["last_run_at"]
+
+              # Restart celery-beat and verify it resumes ticking and updates last_run_at
+              subprocess.check_call(["docker", "compose", "restart", "celery-beat"])
+              beat_id = subprocess.check_output(
+                  ["docker", "compose", "ps", "-a", "-q", "celery-beat"],
+                  text=True,
+              ).strip()
+              health_deadline = time.time() + 60
+              while time.time() < health_deadline:
+                  health_state = subprocess.check_output(
+                      ["docker", "inspect", "--format={{.State.Health.Status}}", beat_id],
+                      text=True,
+                  ).strip()
+                  if health_state == "healthy":
+                      break
+                  time.sleep(1)
+              assert health_state == "healthy", f"celery-beat unhealthy after restart: {health_state}"
+
+              tick_deadline = time.time() + 45
+              rec_after = {}
+              while time.time() < tick_deadline:
+                  _, _, rec_after_raw = req("GET", "/health/recovery")
+                  rec_after = json.loads(rec_after_raw)
+                  if rec_after.get("status") == "ok" and rec_after.get("last_run_at") != last_run_before:
+                      break
+                  time.sleep(1)
+              assert rec_after.get("status") == "ok", rec_after
+              assert rec_after.get("last_run_at") != last_run_before, (last_run_before, rec_after)
 
               _, _, metrics_raw = req("GET", "/metrics")
               assert b"vlsi_recovery_last_run_timestamp_seconds" in metrics_raw, metrics_raw.decode()
-              print(f"Live automatic stale-job recovery PASSED (job={stale_job_id}, sha256={dl_sha}, health={rec_health})")
+              print(
+                  f"Live automatic stale-job recovery PASSED "
+                  f"(cloud={cloud_stale_id}, sha256={dl_sha}, "
+                  f"self_hosted_requeued={sh_stale_id}, "
+                  f"beat_restart={last_run_before}->{rec_after['last_run_at']})"
+              )
           except Exception:
               msg = " ".join(traceback.format_exc().splitlines()[-4:])[:500]
               print(f"::error title=auto-recovery-error::{msg}")

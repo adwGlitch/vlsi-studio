@@ -6,7 +6,7 @@ import contextlib
 import json
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import redis
@@ -14,9 +14,14 @@ from celery import Celery
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.database import get_session_factory
-from app.models import EdaJob, JobStatus
-from app.services.job_service import execute_reference_job_inline, recover_stale_jobs_and_workers
+from app.database import get_session_factory, utcnow
+from app.models import EdaJob, JobStatus, WorkerType
+from app.services.job_service import (
+    _target_worker_type_clause,
+    execute_reference_job_inline,
+    is_cloud_dispatch_target,
+    recover_stale_jobs_and_workers,
+)
 from app.services.storage_cleanup import replay_pending_storage_cleanups
 
 logger = logging.getLogger("vlsi.celery")
@@ -24,6 +29,8 @@ logger = logging.getLogger("vlsi.celery")
 RECOVERY_LOCK_KEY = "vlsi:recovery:lock"
 STORAGE_CLEANUP_LOCK_KEY = "vlsi:storage_cleanup:lock"
 RECOVERY_LAST_RUN_KEY = "vlsi:recovery:last_run"
+STRANDED_JOB_REENQUEUE_PREFIX = "vlsi:job:reenqueue:"
+STRANDED_JOB_SCAN_LIMIT = 50
 _RELEASE_LOCK_LUA = (
     'if redis.call("get", KEYS[1]) == ARGV[1] then '
     'return redis.call("del", KEYS[1]) '
@@ -149,9 +156,56 @@ def recover_stale_task() -> dict[str, int]:
                     if isinstance(row.payload_json, dict)
                     else None
                 )
-                if desired_type is None or desired_type == "" or desired_type == "CLOUD":
+                if is_cloud_dispatch_target(desired_type):
                     enqueue_reference_job(jid)
             db.commit()
+
+        # Re-enqueue stranded QUEUED cloud/unpinned jobs (e.g., failed initial publish
+        # during a transient Redis outage) with a bounded per-job Redis NX cooldown.
+        if redis_client is not None:
+            cooldown_seconds = max(cfg.job_lease_seconds, 120)
+            stranded_cutoff = utcnow() - timedelta(seconds=cooldown_seconds)
+            try:
+                stranded_rows = db.execute(
+                    select(EdaJob.id, EdaJob.payload_json)
+                    .where(
+                        EdaJob.status == JobStatus.QUEUED,
+                        EdaJob.worker_id.is_(None),
+                        EdaJob.queued_at <= stranded_cutoff,
+                        _target_worker_type_clause(WorkerType.CLOUD),
+                    )
+                    .order_by(EdaJob.queued_at.asc(), EdaJob.id.asc())
+                    .limit(STRANDED_JOB_SCAN_LIMIT)
+                ).all()
+                for srow in stranded_rows:
+                    desired_type = (
+                        srow.payload_json.get("target_worker_type")
+                        if isinstance(srow.payload_json, dict)
+                        else None
+                    )
+                    if not is_cloud_dispatch_target(desired_type):
+                        continue
+                    cooldown_key = f"{STRANDED_JOB_REENQUEUE_PREFIX}{srow.id}"
+                    try:
+                        acquired = redis_client.set(
+                            cooldown_key,
+                            "1",
+                            nx=True,
+                            ex=cooldown_seconds,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Skipping stranded job %s re-enqueue cooldown check (%s)",
+                            srow.id,
+                            type(exc).__name__,
+                        )
+                        continue
+                    if acquired:
+                        enqueue_reference_job(srow.id)
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                logger.warning("Stranded queued job scan failed (%s)", type(exc).__name__)
 
         # Transaction 2: replay pending storage cleanups isolated from job recovery locks.
         storage_cleanup: dict[str, int] = {
@@ -230,7 +284,7 @@ def enqueue_reference_job(job_id: uuid.UUID) -> None:
     try:
         execute_reference_task.apply_async(args=[str(job_id)], retry=False)  # type: ignore[attr-defined]
     except Exception as exc:
-        # Leave job QUEUED so cloud worker or self-hosted polling agent picks it up safely.
+        # Leave job QUEUED without failing submit; recover_stale_task retries stranded jobs.
         logger.warning(
             "Celery enqueue failed for job %s (%s); job remains QUEUED", job_id, type(exc).__name__
         )
