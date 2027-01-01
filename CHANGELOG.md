@@ -7,22 +7,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ### Status
 
-**All 10 Codex PR #1 findings resolved and verified with 8/8 GitHub Actions workflows passing on `5ba4a20b7245bf2bb94af5013a0e932869992f49`.** PR #1 remains open and unmerged; release tag `v0.1.0-m1` is **NOT yet created**.
+**All 11 Codex PR #1 findings resolved and independently audited (`PASS`), with 8/8 GitHub Actions workflows passing on `ea1b282a53464a188d411818adc32c449f00dc40`.** PR #1 remains open and unmerged; release tag `v0.1.0-m1` is **NOT yet created**.
+
+### Fixed & Hardened (M1 Complete Review Closure — `85d24c8` → `ea1b282`)
+
+- **Exact staged-file manifest coverage (`workers/reference-worker/reference_worker/task.py`, `workers/common/vlsi_worker_common/security.py`, `apps/api/app/services/job_service.py`):**
+  - Enforced authoritative `E == A` normalized path-set equality (`missing_files`, `extra_files`), rejected duplicate normalized paths, validated 64-hex `sha256_hash` and integer `file_count`, handled empty sealed manifests explicitly, hardened `safe_join_within` and `os.walk(..., followlinks=False)` against symlink escapes, redacted host paths/URL credentials from errors/logs, and aligned `execute_reference_job_inline` staging/transition error recovery. Added 20 reference-worker tests.
+- **Worker fencing, deadlock prevention & recovery resilience (`apps/api/app/routes/workers.py`, `services/celery_app.py`, `services/job_service.py`, `workers/self-hosted-agent/`):**
+  - Enforced server-derived HMAC `X-Job-Fencing-Token` across all 4 worker job endpoints (`files`, `events`, `status`, `artifacts`) plus `TERMINAL_JOB_STATUSES` checks, `content_type[:128]` clamping, `OFFLINE`/`DRAINING` claim guard, and agent background lease-renewal heartbeat (skipping blank container log lines).
+  - Enforced consistent `Worker -> EdaJob ORDER BY id ASC` lock ordering in `worker_heartbeat` and `recover_stale_jobs_and_workers` to prevent multi-job PostgreSQL `40P01` deadlocks; fixed Redis client leak on skipped recovery ticks; decoupled `RECOVERY_LOCK_KEY` and `STORAGE_CLEANUP_LOCK_KEY`; bounded keyset-paginated stranded `QUEUED` scan (`STRANDED_JOB_MAX_INSPECT=250`) with short failure cooldown (`15s`); switched beat heartbeat update to atomic `_RECORD_HEARTBEAT_LUA`.
+- **RBAC TOCTOU, post-commit race, WS isolation, production guards, and API client (`files.py`, `revisions.py`, `projects.py`, `ws.py`, `event_bus.py`, `config.py`, `main.py`, `dependencies.py`, `packages/api-client/src/index.ts`):**
+  - Added under-lock RBAC and project-ownership rechecks in `upload_revision_file` and `seal_revision`, non-locking RBAC precheck in `delete_project`, and removed post-commit `db.refresh` races in `upload_revision_file` and `create_project`.
+  - Isolated `PRIVATE` project WebSocket events onto `vlsi:project:{project_id}`; tightened `validate_production_safety()` and production OpenAPI gating; removed `X-Worker-Token` CSRF/CORS exposure; added savepoint recovery & `409` unique-constraint handling across routes; unified `fetchFileContent`/`fetchArtifactContent` single-flight refresh (`16/16` API client Vitest tests) and added `tests/integration/test_m1_closure_regressions.py`.
 
 ### Fixed (M1 Final Hotfix — `f9710e7` → `5ba4a20`)
 
-- **Off-loop non-blocking S3/local uploads (`apps/api/app/services/storage.py`, `routes/files.py`, `services/job_service.py`, `routes/workers.py`):**
-  - Added `_storage_init_lock`, hard-capped `ThreadPoolExecutor(max_workers=10, thread_name_prefix="vlsi-storage")` with `contextvars.copy_context()` propagation, explicit `max_pool_connections=20`, `run_storage_call`, `delete_object_offloop` (`anyio.CancelScope(shield=True)` + `asyncio.shield(asyncio.wrap_future(...))`), and `threading.Lock`-coordinated `put_bytes_offloop` preventing DELETE-before-PUT races and double-deletes even under raw `asyncio.Task.cancel()`.
-  - Updated `upload_revision_file` and `worker_upload_artifact` to offload cold-start `get_storage()`, `put_bytes`, and cleanup deletes, clear `chunks` immediately after `b"".join(chunks)`, and guard DB critical sections with `committed` / `except BaseException:` shielded cleanup. Moved `worker_upload_artifact` S3 PUT outside `EdaJob FOR UPDATE` via optional keyword-only `artifact_id` & `stored` parameters on `store_job_artifact`.
-  - Added `tests/integration/test_nonblocking_storage_uploads.py` (20 deterministic tests covering S3/local off-loop execution, HTTP/WS responsiveness during blocked S3 PUT, parallel `Barrier(3)` threads, upload/seal & duplicate-path & job-cancel races, DB commit failure cleanup, pre-cancel, raw `Task.cancel()` hard-cap enforcement, mid-PUT deferred delete, cancelled `CancelScope` shielding, queued delete shielding, and pre-PUT authz/validation).
+- **Off-loop non-blocking S3/local uploads (`apps/api/app/services/storage.py`, `routes/files.py`, `services/job_service.py`, `routes/workers.py`):** Capped `ThreadPoolExecutor(max_workers=10)`, `max_pool_connections=20`, lock-coordinated `put_bytes_offloop`, `asyncio.shield` + `CancelScope(shield=True)` `delete_object_offloop`, and `test_nonblocking_storage_uploads.py` (20 tests).
 
 ### Fixed (Final M1 Fix — `df9532d` → `5477e49`)
 
-- **Serialized concurrent revision-number allocation (`apps/api/app/routes/revisions.py`):** Non-locking `Project` + RBAC pre-check before `db.rollback()`, then `Project FOR UPDATE` (`populate_existing=True`) before RBAC re-check, `parent_revision_id` validation, `MAX(revision_number)+1`, optional `auto_seal`, `audit_log`, and `commit()`; strict fail-closed `uq_revision_project_number` `23505` retry (max 3) → `409 REVISION_NUMBER_CONFLICT`. Added `test_revision_allocation_concurrency.py` (22 tests: 14 SQLite/unit + 8 live PG 16).
+- **Serialized concurrent revision-number allocation (`apps/api/app/routes/revisions.py`):** Non-locking precheck + `Project FOR UPDATE` serialization + fail-closed `409 REVISION_NUMBER_CONFLICT` (`test_revision_allocation_concurrency.py`: 22 tests).
 
 ### Fixed (Round 3 Hardening — `f370678` → `df9532d`)
 
-- Explicit `CLOUD`-pinned job dispatch via shared `is_cloud_dispatch_target()`, worker lease renewal on `worker_heartbeat`/`worker_post_event`, bounded stranded-`QUEUED` re-enqueue in `recover_stale_task`, `test_job_dispatch_routing.py` (21), PG 16 `CLOUD` vs `SELF_HOSTED` `SKIP LOCKED` race, and live Infrastructure CI `CLOUD`/`SELF_HOSTED`/beat-restart checks.
+- Explicit `CLOUD`-pinned job dispatch via shared `is_cloud_dispatch_target()`, lease renewal on heartbeat/events, and bounded stranded-`QUEUED` recovery (`test_job_dispatch_routing.py`: 21 tests).
 
 ### Added & Fixed (Round 2 Hardening — `3fdd62f` → `e1a36c2`)
 
