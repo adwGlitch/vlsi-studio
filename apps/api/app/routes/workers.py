@@ -57,7 +57,13 @@ from app.services.job_service import (
     transition_job_status,
 )
 from app.services.state_machine import TERMINAL_JOB_STATUSES
-from app.services.storage import get_storage
+from app.services.storage import (
+    build_artifact_storage_key,
+    delete_object_offloop,
+    get_storage,
+    put_bytes_offloop,
+    run_storage_call,
+)
 
 router = APIRouter(prefix="/workers", tags=["workers"])
 
@@ -349,6 +355,8 @@ async def worker_upload_artifact(
     job = _assert_worker_owns_job(db, worker_id, job_id)
     if job.status in TERMINAL_JOB_STATUSES:
         raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
+    org_id = job.organization_id
+    project_id = job.project_id
     # Close read snapshot before streaming bytes so concurrent cancellations/reassignments
     # are visible on SQLite and no idle-in-transaction lock stays open on PostgreSQL.
     db.rollback()
@@ -360,25 +368,39 @@ async def worker_upload_artifact(
         if total > settings.max_upload_bytes:
             raise AppError(413, "ARTIFACT_TOO_LARGE", "Artifact exceeds size limit")
         chunks.append(chunk)
+    data = b"".join(chunks)
+    chunks.clear()
 
-    job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
-    if job.status in TERMINAL_JOB_STATUSES:
-        raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
+    artifact_id = uuid.uuid4()
+    storage_key = build_artifact_storage_key(org_id, project_id, job_id, artifact_id)
+    content_type = file.content_type or "application/json"
+    storage = await run_storage_call(get_storage)
+    stored = await put_bytes_offloop(storage, storage_key, data, content_type)
 
-    artifact = store_job_artifact(
-        db,
-        job=job,
-        name=file.filename or "artifact.json",
-        data=b"".join(chunks),
-        content_type=file.content_type or "application/json",
-        artifact_type=artifact_type[:64],
-    )
-    storage_key = artifact.storage_key
+    committed = False
     try:
+        job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
+        if job.status in TERMINAL_JOB_STATUSES:
+            raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
+
+        artifact = store_job_artifact(
+            db,
+            job=job,
+            name=file.filename or "artifact.json",
+            data=data,
+            content_type=content_type,
+            artifact_type=artifact_type[:64],
+            artifact_id=artifact_id,
+            stored=stored,
+        )
         db.commit()
-    except Exception:
-        db.rollback()
-        get_storage().delete_object_checked(storage_key)
+        committed = True
+    except BaseException:
+        try:
+            db.rollback()
+        finally:
+            if not committed:
+                await delete_object_offloop(storage, stored.key)
         raise
     db.refresh(artifact)
     return ArtifactResponse.model_validate(artifact)

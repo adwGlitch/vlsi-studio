@@ -33,6 +33,7 @@ from app.models import (
 from app.services.event_bus import emit_job_ws_event
 from app.services.state_machine import validate_job_transition
 from app.services.storage import (
+    StoredObject,
     build_artifact_storage_key,
     get_storage,
 )
@@ -590,6 +591,8 @@ def store_job_artifact(
     content_type: str = "application/json",
     artifact_type: str = "report",
     metadata_json: dict[str, Any] | None = None,
+    artifact_id: uuid.UUID | None = None,
+    stored: StoredObject | None = None,
 ) -> Artifact:
     settings = get_settings()
     if len(data) > settings.max_upload_bytes:
@@ -600,30 +603,44 @@ def store_job_artifact(
         )
     cleaned_name = "".join(ch for ch in name if ord(ch) >= 32 and ord(ch) != 127)
     safe_name = cleaned_name.replace("\\", "/").split("/")[-1][:255] or "artifact.bin"
-    artifact_id = uuid.uuid4()
-    storage_key = build_artifact_storage_key(
-        job.organization_id, job.project_id, job.id, artifact_id
-    )
-    stored = get_storage().put_bytes(storage_key, data, content_type)
+    if stored is not None:
+        if artifact_id is None:
+            raise ValueError("artifact_id is required when stored is provided")
+        expected_key = build_artifact_storage_key(
+            job.organization_id, job.project_id, job.id, artifact_id
+        )
+        if stored.key != expected_key:
+            raise ValueError("stored.key does not match expected artifact storage key")
+        if len(data) != stored.size_bytes:
+            raise ValueError("len(data) does not match stored.size_bytes")
+        resolved_artifact_id = artifact_id
+        resolved_stored = stored
+    else:
+        resolved_artifact_id = uuid.uuid4()
+        storage_key = build_artifact_storage_key(
+            job.organization_id, job.project_id, job.id, resolved_artifact_id
+        )
+        resolved_stored = get_storage().put_bytes(storage_key, data, content_type)
     artifact = Artifact(
-        id=artifact_id,
+        id=resolved_artifact_id,
         job_id=job.id,
         project_id=job.project_id,
         organization_id=job.organization_id,
         name=safe_name,
         artifact_type=artifact_type,
         content_type=content_type,
-        size_bytes=stored.size_bytes,
-        sha256_hash=stored.sha256_hash,
-        storage_bucket=stored.bucket,
-        storage_key=stored.key,
+        size_bytes=resolved_stored.size_bytes,
+        sha256_hash=resolved_stored.sha256_hash,
+        storage_bucket=resolved_stored.bucket,
+        storage_key=resolved_stored.key,
         metadata_json=metadata_json or {},
     )
     try:
         db.add(artifact)
         db.flush()
     except Exception:
-        get_storage().delete_object_checked(stored.key)
+        if stored is None:
+            get_storage().delete_object_checked(resolved_stored.key)
         raise
     return artifact
 

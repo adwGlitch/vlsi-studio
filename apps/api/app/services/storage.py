@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import functools
 import hashlib
 import logging
 import re
+import threading
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ParamSpec, TypeVar
 
+import anyio
 import boto3
 from botocore.client import Config
 from botocore.exceptions import BotoCoreError, ClientError
@@ -107,6 +115,7 @@ class S3StorageBackend(StorageBackend):
                 signature_version="s3v4",
                 connect_timeout=2,
                 read_timeout=5,
+                max_pool_connections=20,
                 retries={"max_attempts": 2},
                 s3={"addressing_style": "path"},
             ),
@@ -219,24 +228,133 @@ class LocalStorageBackend(StorageBackend):
         return self.root_dir.is_dir(), f"local:{self.root_dir.name}"
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
 _storage_override: StorageBackend | None = None
 _storage_instance: StorageBackend | None = None
+_storage_init_lock = threading.Lock()
+
+_STORAGE_THREADPOOL_LIMIT = 10
+_storage_executor: ThreadPoolExecutor | None = None
+_executor_guard = threading.Lock()
+
+
+def _get_storage_executor() -> ThreadPoolExecutor:
+    global _storage_executor
+    with _executor_guard:
+        if _storage_executor is None:
+            _storage_executor = ThreadPoolExecutor(
+                max_workers=_STORAGE_THREADPOOL_LIMIT,
+                thread_name_prefix="vlsi-storage",
+            )
+        return _storage_executor
+
+
+async def run_storage_call(fn: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """Run a blocking storage call on a hard-capped ThreadPoolExecutor.
+
+    Using a dedicated executor prevents raw asyncio.Task.cancel() from releasing
+    a semaphore slot prematurely while a worker thread is still blocked in S3.
+    """
+    ctx = contextvars.copy_context()
+    loop = asyncio.get_running_loop()
+    call = functools.partial(fn, *args, **kwargs)
+    return await loop.run_in_executor(_get_storage_executor(), ctx.run, call)
+
+
+async def delete_object_offloop(
+    storage: StorageBackend,
+    key: str,
+    *,
+    cleanup_fn: Callable[[StorageBackend, str], None] | None = None,
+) -> None:
+    """Best-effort shielded off-loop cleanup for an orphaned storage object."""
+    ctx = contextvars.copy_context()
+    loop = asyncio.get_running_loop()
+    executor = _get_storage_executor()
+
+    def _do_cleanup() -> None:
+        if cleanup_fn is not None:
+            cleanup_fn(storage, key)
+        else:
+            storage.delete_object_checked(key)
+
+    cf_future = executor.submit(ctx.run, _do_cleanup)
+    with anyio.CancelScope(shield=True):
+        # Shield against raw Task.cancel() too so a queued delete still executes.
+        await asyncio.shield(asyncio.wrap_future(cf_future, loop=loop))
+
+
+async def put_bytes_offloop(
+    storage: StorageBackend,
+    key: str,
+    data: bytes,
+    content_type: str,
+    *,
+    cleanup_fn: Callable[[StorageBackend, str], None] | None = None,
+) -> StoredObject:
+    """Upload bytes off-loop with race-free, at-most-once cleanup on cancellation."""
+    lock = threading.Lock()
+    state = {"cancelled": False, "put_ok": False}
+    stored_key = key
+
+    def _run_cleanup(target_key: str) -> None:
+        if cleanup_fn is not None:
+            cleanup_fn(storage, target_key)
+        else:
+            storage.delete_object_checked(target_key)
+
+    def _put_and_maybe_cleanup() -> StoredObject | None:
+        nonlocal stored_key
+        with lock:
+            if state["cancelled"]:
+                return None
+        result = storage.put_bytes(key, data, content_type)
+        with lock:
+            if state["cancelled"]:
+                need_cleanup = True
+            else:
+                state["put_ok"] = True
+                stored_key = result.key
+                need_cleanup = False
+        if need_cleanup:
+            _run_cleanup(result.key)
+            return None
+        return result
+
+    try:
+        stored = await run_storage_call(_put_and_maybe_cleanup)
+    except BaseException:
+        with lock:
+            state["cancelled"] = True
+            need_cleanup = state["put_ok"]
+            cleanup_key = stored_key
+        if need_cleanup:
+            await delete_object_offloop(storage, cleanup_key, cleanup_fn=cleanup_fn)
+        raise
+
+    if stored is None:
+        raise asyncio.CancelledError()
+    return stored
 
 
 def get_storage() -> StorageBackend:
     global _storage_instance
-    if _storage_override is not None:
-        return _storage_override
-    if _storage_instance is None:
-        settings = get_settings()
-        if settings.storage_backend == "s3":
-            _storage_instance = S3StorageBackend(settings)
-        else:
-            _storage_instance = LocalStorageBackend(Path(settings.local_storage_path))
-    return _storage_instance
+    with _storage_init_lock:
+        if _storage_override is not None:
+            return _storage_override
+        if _storage_instance is None:
+            settings = get_settings()
+            if settings.storage_backend == "s3":
+                _storage_instance = S3StorageBackend(settings)
+            else:
+                _storage_instance = LocalStorageBackend(Path(settings.local_storage_path))
+        return _storage_instance
 
 
 def set_storage_override(backend: StorageBackend | None) -> None:
     global _storage_override, _storage_instance
-    _storage_override = backend
-    _storage_instance = None
+    with _storage_init_lock:
+        _storage_override = backend
+        _storage_instance = None

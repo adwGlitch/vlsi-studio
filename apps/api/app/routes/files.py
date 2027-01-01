@@ -22,7 +22,10 @@ from app.services.audit import record_audit_log
 from app.services.storage import (
     StorageBackend,
     build_source_storage_key,
+    delete_object_offloop,
     get_storage,
+    put_bytes_offloop,
+    run_storage_call,
     validate_and_normalize_relative_path,
 )
 
@@ -145,6 +148,7 @@ async def upload_revision_file(
             )
         chunks.append(chunk)
     data = b"".join(chunks)
+    chunks.clear()
     if len(data) == 0:
         raise AppError(400, "EMPTY_FILE", "Uploaded file must not be empty")
 
@@ -157,12 +161,15 @@ async def upload_revision_file(
     content_type = (file.content_type or "text/plain")[:128]
     file_id = uuid.uuid4()
     storage_key = build_source_storage_key(org_id, project_id, rev_id, file_id)
-    storage = get_storage()
-    stored = storage.put_bytes(storage_key, data, content_type)
+    storage = await run_storage_call(get_storage)
+    stored = await put_bytes_offloop(
+        storage, storage_key, data, content_type, cleanup_fn=_safe_delete_object
+    )
 
     # Critical section: lock parent project FOR SHARE then design_revisions FOR UPDATE
     # (consistent parent->child order with delete_project and seal_revision to prevent AB-BA
     # deadlocks) before rechecking status/duplicates and inserting.
+    committed = False
     try:
         locked_project = db.execute(
             select(Project)
@@ -229,17 +236,20 @@ async def upload_revision_file(
             },
         )
         db.commit()
+        committed = True
     except AppError:
         try:
             db.rollback()
         finally:
-            _safe_delete_object(storage, stored.key)
+            if not committed:
+                await delete_object_offloop(storage, stored.key, cleanup_fn=_safe_delete_object)
         raise
     except IntegrityError as exc:
         try:
             db.rollback()
         finally:
-            _safe_delete_object(storage, stored.key)
+            if not committed:
+                await delete_object_offloop(storage, stored.key, cleanup_fn=_safe_delete_object)
         if _is_duplicate_source_file_error(exc):
             raise AppError(
                 409,
@@ -247,11 +257,12 @@ async def upload_revision_file(
                 f"File '{normalized_path}' already exists in this revision",
             ) from exc
         raise
-    except Exception:
+    except BaseException:
         try:
             db.rollback()
         finally:
-            _safe_delete_object(storage, stored.key)
+            if not committed:
+                await delete_object_offloop(storage, stored.key, cleanup_fn=_safe_delete_object)
         raise
 
     db.refresh(sf)
