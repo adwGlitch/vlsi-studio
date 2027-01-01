@@ -10,7 +10,18 @@ REDACTED = "[REDACTED]"
 
 ALLOWED_REFERENCE_TASKS: frozenset[str] = frozenset({"manifest_digest"})
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
 _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"://([^:@/\s]+):([^@/\s]+)@"),
+        r"://\1:[REDACTED]@",
+    ),
+    (
+        re.compile(r"://:([^@/\s]+)@"),
+        r"://:[REDACTED]@",
+    ),
     (
         re.compile(r"(?i)(authorization\s*[:=]\s*bearer)\s+([A-Za-z0-9\-._~+/]+=*)"),
         r"\1 [REDACTED]",
@@ -47,25 +58,50 @@ def compute_file_sha256(path: Path, chunk_size: int = 65536) -> str:
 
 
 def redact_sensitive_text(text: str) -> str:
-    """Scrub secrets, passwords, API keys, and bearer tokens from log strings."""
+    """Scrub secrets, passwords, API keys, URL credentials, and bearer tokens from log strings."""
     cleaned = text
     for pattern, replacement in _SENSITIVE_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
     return cleaned
 
 
+def normalize_relative_path(raw_path: str) -> str:
+    """Validate and normalize a relative design path; reject traversal and invalid names."""
+    if not isinstance(raw_path, str):
+        raise ValueError("Relative path must be a string")
+    if not raw_path or not raw_path.strip():
+        raise ValueError("Relative path cannot be empty")
+    if _CONTROL_CHAR_RE.search(raw_path):
+        raise ValueError("Relative path contains control characters")
+
+    normalized = raw_path.strip().replace("\\", "/")
+    if normalized.startswith("/") or _WINDOWS_DRIVE_RE.match(normalized):
+        raise ValueError("Absolute paths are not permitted")
+
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise ValueError("Path traversal segments are not permitted")
+
+    cleaned = "/".join(parts)
+    if len(cleaned) > 512:
+        raise ValueError("Relative path exceeds maximum length of 512 chars")
+    return cleaned
+
+
 def safe_join_within(base_dir: Path, relative_path: str) -> Path:
     """Resolve ``relative_path`` strictly inside ``base_dir`` or raise ValueError."""
-    if not relative_path or "\x00" in relative_path:
-        raise ValueError("Invalid relative path")
-    normalized = relative_path.replace("\\", "/")
-    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
-        raise ValueError("Absolute paths are not permitted")
-    parts = [p for p in normalized.split("/") if p]
-    if not parts or any(p in (".", "..") for p in parts):
-        raise ValueError("Path traversal segments are not permitted")
+    if base_dir.is_symlink():
+        raise ValueError("Workspace root cannot be a symlink")
+    clean = normalize_relative_path(relative_path)
+    parts = clean.split("/")
+    cur = base_dir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError("Symlinks are not permitted in workspace paths")
+
     base_resolved = base_dir.resolve()
-    target = (base_resolved.joinpath(*parts)).resolve()
+    target = cur.resolve()
     if not target.is_relative_to(base_resolved):
         raise ValueError("Resolved path escapes workspace root")
     return target

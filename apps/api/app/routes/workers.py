@@ -5,8 +5,19 @@ from __future__ import annotations
 import uuid
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
-from sqlalchemy import or_, select, update
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -51,10 +62,12 @@ from app.services.job_service import (
     _lock_job,
     append_job_event,
     claim_next_job,
+    compute_job_fencing_token,
     is_cloud_dispatch_target,
     recover_stale_jobs_and_workers,
     store_job_artifact,
     transition_job_status,
+    verify_job_fencing_token,
 )
 from app.services.state_machine import TERMINAL_JOB_STATUSES
 from app.services.storage import (
@@ -177,34 +190,54 @@ def worker_heartbeat(
     worker: Worker = Depends(get_authenticated_worker),
     db: Session = Depends(get_db),
 ) -> WorkerResponse:
+    worker_id = worker.id
+    locked_worker = db.execute(
+        select(Worker)
+        .where(Worker.id == worker_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if locked_worker is None:
+        db.rollback()
+        raise AppError(401, "WORKER_AUTH_INVALID", "Invalid worker authentication token")
+
     now = utcnow()
-    worker.status = body.status
-    worker.resources_json = body.resources_json
+    locked_worker.status = body.status
+    locked_worker.resources_json = body.resources_json
     if body.capabilities_json is not None:
-        worker.capabilities_json = body.capabilities_json
-    worker.last_heartbeat_at = now
-    db.execute(
-        update(EdaJob)
+        locked_worker.capabilities_json = body.capabilities_json
+    locked_worker.last_heartbeat_at = now
+    # Flush Worker lock/mutation before touching EdaJob so lock order matches
+    # recover_stale_jobs_and_workers (Worker -> EdaJob ORDER BY id ASC) and
+    # prevents multi-row AB-BA deadlocks.
+    db.flush()
+    active_job_stmt = (
+        select(EdaJob)
         .where(
-            EdaJob.worker_id == worker.id,
+            EdaJob.worker_id == locked_worker.id,
             EdaJob.status.in_((JobStatus.CLAIMED, JobStatus.RUNNING)),
         )
-        .values(
-            lease_expires_at=now + timedelta(seconds=get_settings().job_lease_seconds),
-            updated_at=now,
-        )
-        .execution_options(synchronize_session=False)
+        .order_by(EdaJob.id.asc())
+        .execution_options(populate_existing=True)
     )
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        active_job_stmt = active_job_stmt.with_for_update()
+    active_jobs = db.execute(active_job_stmt).scalars().all()
+    if active_jobs:
+        new_lease_expiry = now + timedelta(seconds=get_settings().job_lease_seconds)
+        for active_job in active_jobs:
+            active_job.lease_expires_at = new_lease_expiry
+            active_job.updated_at = now
     db.commit()
-    db.refresh(worker)
+    db.refresh(locked_worker)
     emit_worker_ws_event(
-        worker_id=str(worker.id),
-        org_id=str(worker.organization_id) if worker.organization_id else None,
+        worker_id=str(locked_worker.id),
+        org_id=str(locked_worker.organization_id) if locked_worker.organization_id else None,
         event="WORKER_HEARTBEAT",
-        status=worker.status.value,
-        payload={"resources": worker.resources_json},
+        status=locked_worker.status.value,
+        payload={"resources": locked_worker.resources_json},
     )
-    return WorkerResponse.model_validate(worker)
+    return WorkerResponse.model_validate(locked_worker)
 
 
 @router.post("/jobs/claim", response_model=WorkerClaimedJobPayload | None)
@@ -227,8 +260,10 @@ def worker_claim_job(
     )
     db.commit()
     db.refresh(job)
+    fencing_token = compute_job_fencing_token(job, get_settings())
     return WorkerClaimedJobPayload(
         job=JobResponse.model_validate(job),
+        fencing_token=fencing_token,
         manifest_hash=revision.manifest_hash if revision else None,
         manifest_json=revision.manifest_json if revision else {},
         files=[
@@ -244,13 +279,21 @@ def worker_claim_job(
 
 
 def _assert_worker_owns_job(
-    db: Session, worker_id: uuid.UUID, job_id: uuid.UUID, *, lock: bool = False
+    db: Session,
+    worker_id: uuid.UUID,
+    job_id: uuid.UUID,
+    *,
+    lock: bool = False,
+    fencing_token: str | None = None,
+    settings: Settings | None = None,
 ) -> EdaJob:
     job = _lock_job(db, job_id) if lock else db.get(EdaJob, job_id)
     if job is None:
         raise AppError(404, "JOB_NOT_FOUND", "Job not found")
     if job.worker_id != worker_id:
         raise AppError(403, "FORBIDDEN", "Worker is not assigned to this job")
+    if not verify_job_fencing_token(job, fencing_token, settings or get_settings()):
+        raise AppError(409, "STALE_JOB_LEASE", "Worker fencing token is missing or stale")
     return job
 
 
@@ -259,9 +302,12 @@ def worker_download_job_file(
     job_id: uuid.UUID,
     file_id: uuid.UUID,
     worker: Worker = Depends(get_authenticated_worker),
+    x_job_fencing_token: str | None = Header(default=None, alias="X-Job-Fencing-Token"),
     db: Session = Depends(get_db),
 ) -> Response:
-    job = _assert_worker_owns_job(db, worker.id, job_id)
+    job = _assert_worker_owns_job(db, worker.id, job_id, fencing_token=x_job_fencing_token)
+    if job.status in TERMINAL_JOB_STATUSES:
+        raise AppError(409, "JOB_TERMINAL", "Cannot download files for a completed job")
     sf = db.get(SourceFile, file_id)
     if sf is None or sf.revision_id != job.revision_id:
         raise AppError(404, "FILE_NOT_FOUND", "File does not belong to this job's revision")
@@ -280,10 +326,13 @@ def worker_post_event(
     job_id: uuid.UUID,
     body: WorkerJobEventCreateRequest,
     worker: Worker = Depends(get_authenticated_worker),
+    x_job_fencing_token: str | None = Header(default=None, alias="X-Job-Fencing-Token"),
     db: Session = Depends(get_db),
 ) -> JobEventResponse:
     worker_id = worker.id
-    job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
+    job = _assert_worker_owns_job(
+        db, worker_id, job_id, lock=True, fencing_token=x_job_fencing_token
+    )
     if job.status in TERMINAL_JOB_STATUSES:
         raise AppError(409, "JOB_TERMINAL", "Cannot append events to a completed job")
     ev = append_job_event(
@@ -312,6 +361,7 @@ def worker_update_job_status(
     job_id: uuid.UUID,
     body: WorkerJobStatusUpdateRequest,
     worker: Worker = Depends(get_authenticated_worker),
+    x_job_fencing_token: str | None = Header(default=None, alias="X-Job-Fencing-Token"),
     db: Session = Depends(get_db),
 ) -> JobResponse:
     if body.status not in _WORKER_ALLOWED_TARGET_STATUSES:
@@ -321,7 +371,9 @@ def worker_update_job_status(
             f"Workers may only report RUNNING, SUCCESS, or FAILED (got {body.status.value})",
         )
     worker_id = worker.id
-    job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
+    job = _assert_worker_owns_job(
+        db, worker_id, job_id, lock=True, fencing_token=x_job_fencing_token
+    )
     if job.status in TERMINAL_JOB_STATUSES:
         raise AppError(409, "JOB_TERMINAL", "Cannot update status of a completed job")
     transition_job_status(
@@ -348,11 +400,14 @@ async def worker_upload_artifact(
     file: UploadFile = File(...),
     artifact_type: str = Form(default="reference_report"),
     worker: Worker = Depends(get_authenticated_worker),
+    x_job_fencing_token: str | None = Header(default=None, alias="X-Job-Fencing-Token"),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ArtifactResponse:
     worker_id = worker.id
-    job = _assert_worker_owns_job(db, worker_id, job_id)
+    job = _assert_worker_owns_job(
+        db, worker_id, job_id, fencing_token=x_job_fencing_token, settings=settings
+    )
     if job.status in TERMINAL_JOB_STATUSES:
         raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
     org_id = job.organization_id
@@ -373,13 +428,20 @@ async def worker_upload_artifact(
 
     artifact_id = uuid.uuid4()
     storage_key = build_artifact_storage_key(org_id, project_id, job_id, artifact_id)
-    content_type = file.content_type or "application/json"
+    content_type = (file.content_type or "application/json")[:128]
     storage = await run_storage_call(get_storage)
     stored = await put_bytes_offloop(storage, storage_key, data, content_type)
 
     committed = False
     try:
-        job = _assert_worker_owns_job(db, worker_id, job_id, lock=True)
+        job = _assert_worker_owns_job(
+            db,
+            worker_id,
+            job_id,
+            lock=True,
+            fencing_token=x_job_fencing_token,
+            settings=settings,
+        )
         if job.status in TERMINAL_JOB_STATUSES:
             raise AppError(409, "JOB_TERMINAL", "Cannot upload artifacts to a completed job")
 

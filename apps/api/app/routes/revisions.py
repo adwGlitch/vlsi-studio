@@ -181,7 +181,8 @@ def create_revision(
                 raise
             last_conflict = exc
         else:
-            db.refresh(rev)
+            # expire_on_commit=False keeps attributes populated from flush(), avoiding a
+            # post-commit refresh race with concurrent delete_project on unsealed rows.
             return _enrich_revision(db, rev)
 
     raise AppError(
@@ -260,7 +261,6 @@ def seal_revision(
 
     rev_id = rev.id
     project_id = project.id
-    org_id = project.organization_id
     actor_user_id = current_user.id
     db.rollback()
 
@@ -275,6 +275,11 @@ def seal_revision(
     if locked_project is None:
         db.rollback()
         raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
+    try:
+        require_project_role(db, locked_project, actor_user_id, Role.ENGINEER)
+    except AppError:
+        db.rollback()
+        raise
     locked_rev = db.execute(
         select(DesignRevision)
         .where(DesignRevision.id == rev_id)
@@ -284,6 +289,13 @@ def seal_revision(
     if locked_rev is None:
         db.rollback()
         raise AppError(404, "REVISION_NOT_FOUND", "Design revision not found")
+    if locked_rev.project_id != locked_project.id:
+        db.rollback()
+        raise AppError(
+            409,
+            "REVISION_PROJECT_MISMATCH",
+            "Design revision does not belong to this project",
+        )
     if locked_rev.status == RevisionStatus.SEALED:
         db.rollback()
         raise AppError(
@@ -300,7 +312,7 @@ def seal_revision(
         action="revision.seal",
         resource_type="design_revision",
         resource_id=locked_rev.id,
-        organization_id=org_id,
+        organization_id=locked_project.organization_id,
         actor_user_id=actor_user_id,
         request=request,
         details={"manifest_hash": manifest_hash, "file_count": manifest["file_count"]},

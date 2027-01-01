@@ -13,7 +13,7 @@ from app.database import get_session_factory
 from app.models import EdaJob, OrganizationMember, Project, Role, User
 from app.security.rbac import get_project_role, has_min_role
 from app.security.tokens import decode_access_token
-from app.services.event_bus import event_bus, job_channel, org_channel
+from app.services.event_bus import event_bus, job_channel, org_channel, project_channel
 
 router = APIRouter(prefix="/ws", tags=["realtime"])
 
@@ -89,11 +89,24 @@ async def org_events_stream(websocket: WebSocket) -> None:
             .scalars()
             .all()
         )
+        authorized_projects: list[Project] = []
+        if org_ids:
+            projects = (
+                db.execute(select(Project).where(Project.organization_id.in_(org_ids)))
+                .scalars()
+                .all()
+            )
+            authorized_projects = [
+                p for p in projects if get_project_role(db, p, user.id) is not None
+            ]
     finally:
         db.close()
 
-    channels = [org_channel(str(oid)) for oid in org_ids]
-    channels.append("vlsi:system:workers")
+    channels = [
+        *[org_channel(str(oid)) for oid in org_ids],
+        *[project_channel(str(p.id)) for p in authorized_projects],
+        "vlsi:system:workers",
+    ]
     await websocket.accept()
     try:
         async for message in event_bus.subscribe(channels):

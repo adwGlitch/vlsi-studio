@@ -63,14 +63,21 @@ class FakeRedis:
 
     def eval(self, script: str, numkeys: int, *keys_and_args: str) -> int:
         self.eval_calls.append((script, numkeys, keys_and_args))
-        if numkeys != 1 or len(keys_and_args) != 2:
-            raise ValueError("Unexpected Lua eval arguments")
-        key, token = keys_and_args
-        if self.store.get(key) == token:
-            del self.store[key]
-            self.ttls.pop(key, None)
-            return 1
-        return 0
+        if numkeys == 1 and len(keys_and_args) == 2:
+            key, token = keys_and_args
+            if self.store.get(key) == token:
+                del self.store[key]
+                self.ttls.pop(key, None)
+                return 1
+            return 0
+        if numkeys == 2 and len(keys_and_args) == 5:
+            lock_key, hb_key, token, hb_val, ttl_str = keys_and_args
+            if self.store.get(lock_key) == token:
+                self.store[hb_key] = hb_val
+                self.ttls[hb_key] = int(ttl_str)
+                return 1
+            return 0
+        raise ValueError("Unexpected Lua eval arguments")
 
     def close(self) -> None:
         self.closed = True
@@ -408,6 +415,8 @@ def test_redis_lock_skips_overlap_and_lua_release_checks_owner(
             "jobs_timed_out": 0,
             "jobs_failed": 0,
         }
+        assert fake.closed is True
+        fake.closed = False
         assert enqueued == []
         assert fake.store[celery_module.RECOVERY_LOCK_KEY] == "other-owner-token"
 
@@ -448,7 +457,7 @@ def test_redis_lock_skips_overlap_and_lua_release_checks_owner(
         hb = json.loads(raw_hb.decode("utf-8"))
         assert hb["skipped"] == 0
         assert hb["summary"]["jobs_requeued"] == 1
-        assert hb["storage_cleanup"]["cleanups_attempted"] == 0
+        assert hb["storage_cleanup"] == {"scheduled": 1}
         assert fake.ttls[celery_module.RECOVERY_LAST_RUN_KEY] == max(
             get_settings().recovery_interval_seconds * 6, 86400
         )
@@ -634,14 +643,30 @@ def test_worker_heartbeat_and_event_renew_job_lease(
     assert prov.status_code == 201, prov.text
     worker_headers = {"X-Worker-Token": prov.json()["worker_token"]}
 
+    reg = client.post(
+        "/api/v1/workers/register",
+        json={
+            "name": "lease-node",
+            "hostname": "lease.local",
+            "capabilities_json": {},
+            "resources_json": {"cpu": 2},
+        },
+        headers=worker_headers,
+    )
+    assert reg.status_code == 200, reg.text
+
     claim = client.post("/api/v1/workers/jobs/claim", headers=worker_headers)
     assert claim.status_code == 200, claim.text
     assert claim.json()["job"]["id"] == str(job_id)
+    fenced_headers = {
+        **worker_headers,
+        "X-Job-Fencing-Token": claim.json()["fencing_token"],
+    }
 
     start = client.post(
         f"/api/v1/workers/jobs/{job_id}/status",
         json={"status": "RUNNING"},
-        headers=worker_headers,
+        headers=fenced_headers,
     )
     assert start.status_code == 200, start.text
 
@@ -683,7 +708,7 @@ def test_worker_heartbeat_and_event_renew_job_lease(
     ev = client.post(
         f"/api/v1/workers/jobs/{job_id}/events",
         json={"event_type": "LOG", "level": "INFO", "message": "still computing"},
-        headers=worker_headers,
+        headers=fenced_headers,
     )
     assert ev.status_code == 201, ev.text
     ev_lease = _read_lease()
@@ -745,17 +770,25 @@ def test_storage_cleanup_lock_overlap_and_midrun_lock_loss(
         )
         assert fake.store[celery_module.STORAGE_CLEANUP_LOCK_KEY] == "other-cleanup-owner"
 
-        # Part B: RECOVERY_LOCK_KEY stolen mid-run -> skip heartbeat write and keep new owner.
+        # Part B: RECOVERY_LOCK_KEY is already released BEFORE cleanup replay runs,
+        # while STORAGE_CLEANUP_LOCK_KEY remains held until cleanup finishes.
+        fake.store.pop(celery_module.RECOVERY_LAST_RUN_KEY, None)
         assert (
             celery_module._release_recovery_lock(
                 fake, celery_module.STORAGE_CLEANUP_LOCK_KEY, "other-cleanup-owner"
             )
             is True
         )
-        fake.store.pop(celery_module.RECOVERY_LAST_RUN_KEY, None)
 
-        def _steal_lock_during_cleanup(_db: Any) -> dict[str, int]:
-            fake.store[celery_module.RECOVERY_LOCK_KEY] = "hijacker-owner-token"
+        observed_locks_during_cleanup: list[tuple[bool, bool]] = []
+
+        def _inspect_locks_during_cleanup(_db: Any) -> dict[str, int]:
+            observed_locks_during_cleanup.append(
+                (
+                    celery_module.RECOVERY_LOCK_KEY in fake.store,
+                    celery_module.STORAGE_CLEANUP_LOCK_KEY in fake.store,
+                )
+            )
             return {
                 "cleanups_attempted": 0,
                 "cleanups_completed": 0,
@@ -764,8 +797,22 @@ def test_storage_cleanup_lock_overlap_and_midrun_lock_loss(
             }
 
         monkeypatch.setattr(
-            celery_module, "replay_pending_storage_cleanups", _steal_lock_during_cleanup
+            celery_module, "replay_pending_storage_cleanups", _inspect_locks_during_cleanup
         )
+        celery_module.recover_stale_task()
+        assert observed_locks_during_cleanup == [(False, True)]
+        assert celery_module.STORAGE_CLEANUP_LOCK_KEY not in fake.store
+
+        # Part C: RECOVERY_LOCK_KEY stolen mid-Tx1 -> atomic Lua heartbeat must skip write.
+        fake.store.pop(celery_module.RECOVERY_LAST_RUN_KEY, None)
+        orig_recover = celery_module.recover_stale_jobs_and_workers
+
+        def _steal_lock_during_tx1(*args: Any, **kwargs: Any) -> dict[str, int]:
+            out = orig_recover(*args, **kwargs)
+            fake.store[celery_module.RECOVERY_LOCK_KEY] = "hijacker-owner-token"
+            return out
+
+        monkeypatch.setattr(celery_module, "recover_stale_jobs_and_workers", _steal_lock_during_tx1)
         celery_module.recover_stale_task()
         assert celery_module.RECOVERY_LAST_RUN_KEY not in fake.store
         assert fake.store[celery_module.RECOVERY_LOCK_KEY] == "hijacker-owner-token"

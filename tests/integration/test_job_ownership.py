@@ -103,6 +103,15 @@ def _seed_project_and_job(
             headers=CSRF_HEADERS,
         )
         assert prov.status_code == 201, prov.text
+        reg = client.post(
+            "/api/v1/workers/register",
+            json={
+                "name": f"lab-node-{idx + 1}",
+                "hostname": f"node-{idx + 1}.local",
+            },
+            headers={"X-Worker-Token": prov.json()["worker_token"]},
+        )
+        assert reg.status_code == 200, reg.text
         worker_ids.append(uuid.UUID(prov.json()["worker"]["id"]))
 
     return job_id, worker_ids
@@ -973,3 +982,69 @@ def test_postgres_concurrent_cloud_vs_self_hosted_claim() -> None:
             check_db.close()
     finally:
         engine.dispose()
+
+
+@pytest.mark.integration
+def test_offline_and_draining_workers_cannot_claim_jobs(client: TestClient) -> None:
+    register_and_login(client, "status-gate@vlsi.example.com", "Gate Eng")
+    org_id = client.get("/api/v1/organizations").json()["items"][0]["id"]
+    proj = client.post(
+        "/api/v1/projects",
+        json={"organization_id": org_id, "name": "Gate Chip"},
+        headers=CSRF_HEADERS,
+    ).json()
+    rev = client.post(
+        f"/api/v1/projects/{proj['id']}/revisions",
+        json={"label": "r1", "auto_seal": True},
+        headers=CSRF_HEADERS,
+    ).json()
+    job_res = client.post(
+        "/api/v1/jobs",
+        json={
+            "project_id": proj["id"],
+            "revision_id": rev["id"],
+            "job_type": "REFERENCE",
+            "target_worker_type": "SELF_HOSTED",
+        },
+        headers=CSRF_HEADERS,
+    )
+    assert job_res.status_code == 201, job_res.text
+    job_id = uuid.UUID(job_res.json()["id"])
+
+    prov = client.post(
+        "/api/v1/workers/provision",
+        json={"organization_id": org_id, "name": "offline-node", "hostname": "off.local"},
+        headers=CSRF_HEADERS,
+    )
+    assert prov.status_code == 201, prov.text
+    token = prov.json()["worker_token"]
+
+    # Newly provisioned OFFLINE worker cannot claim jobs before registering.
+    pre_claim = client.post("/api/v1/workers/jobs/claim", headers={"X-Worker-Token": token})
+    assert pre_claim.status_code == 204
+
+    reg = client.post(
+        "/api/v1/workers/register",
+        json={"name": "offline-node", "hostname": "off.local"},
+        headers={"X-Worker-Token": token},
+    )
+    assert reg.status_code == 200, reg.text
+
+    # DRAINING worker via heartbeat cannot claim new jobs either.
+    hb = client.post(
+        "/api/v1/workers/heartbeat",
+        json={"status": "DRAINING", "resources_json": {}},
+        headers={"X-Worker-Token": token},
+    )
+    assert hb.status_code == 200, hb.text
+    drain_claim = client.post("/api/v1/workers/jobs/claim", headers={"X-Worker-Token": token})
+    assert drain_claim.status_code == 204
+
+    db = get_session_factory()()
+    try:
+        job = db.get(EdaJob, job_id)
+        assert job is not None
+        assert job.status == JobStatus.QUEUED
+        assert job.worker_id is None
+    finally:
+        db.close()

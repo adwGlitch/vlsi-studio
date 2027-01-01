@@ -284,7 +284,7 @@ async def _setup_claimed_self_hosted_job(
     org_id: str,
     project_id: str,
     rev_id: str,
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, str]:
     seal_res = await ac.post(f"/api/v1/revisions/{rev_id}/seal", headers=CSRF_HEADERS)
     assert seal_res.status_code == 200, seal_res.text
 
@@ -314,13 +314,21 @@ async def _setup_claimed_self_hosted_job(
     worker_id = str(prov_res.json()["worker"]["id"])
     worker_token = str(prov_res.json()["worker_token"])
 
+    reg_res = await ac.post(
+        "/api/v1/workers/register",
+        json={"name": prov_res.json()["worker"]["name"], "hostname": "worker-node-1"},
+        headers={"X-Worker-Token": worker_token},
+    )
+    assert reg_res.status_code == 200, reg_res.text
+
     claim_res = await ac.post(
         "/api/v1/workers/jobs/claim",
         headers={"X-Worker-Token": worker_token},
     )
     assert claim_res.status_code == 200, claim_res.text
     assert claim_res.json()["job"]["id"] == job_id
-    return job_id, worker_id, worker_token
+    fencing_token = str(claim_res.json()["fencing_token"])
+    return job_id, worker_id, worker_token, fencing_token
 
 
 async def _wait_for_thread_event(event: threading.Event) -> None:
@@ -548,7 +556,7 @@ async def test_event_loop_responsive_during_slow_s3_worker_artifact_upload(
 
     async with _make_async_client(s3_env.app) as ac:
         org_id, project_id, rev_id = await _create_org_project_revision(ac)
-        job_id, _, worker_token = await _setup_claimed_self_hosted_job(
+        job_id, _, worker_token, fencing_token = await _setup_claimed_self_hosted_job(
             ac, org_id, project_id, rev_id
         )
 
@@ -558,7 +566,7 @@ async def test_event_loop_responsive_during_slow_s3_worker_artifact_upload(
                 f"/api/v1/workers/jobs/{job_id}/artifacts",
                 files={"file": ("report.json", artifact_bytes, "application/json")},
                 data={"artifact_type": "reference_report"},
-                headers={"X-Worker-Token": worker_token},
+                headers={"X-Worker-Token": worker_token, "X-Job-Fencing-Token": fencing_token},
             )
         )
         try:
@@ -829,7 +837,7 @@ async def test_slow_s3_worker_artifact_vs_job_cancel_deletes_orphan_offloop(
 
     async with _make_async_client(s3_env.app) as ac:
         org_id, project_id, rev_id = await _create_org_project_revision(ac)
-        job_id, _, worker_token = await _setup_claimed_self_hosted_job(
+        job_id, _, worker_token, fencing_token = await _setup_claimed_self_hosted_job(
             ac, org_id, project_id, rev_id
         )
 
@@ -839,7 +847,7 @@ async def test_slow_s3_worker_artifact_vs_job_cancel_deletes_orphan_offloop(
                 f"/api/v1/workers/jobs/{job_id}/artifacts",
                 files={"file": ("report.json", b'{"status":"late"}\n', "application/json")},
                 data={"artifact_type": "reference_report"},
-                headers={"X-Worker-Token": worker_token},
+                headers={"X-Worker-Token": worker_token, "X-Job-Fencing-Token": fencing_token},
             )
         )
         try:
@@ -927,7 +935,7 @@ async def test_worker_artifact_db_commit_failure_deletes_s3_object_offloop(
 
     async with _make_async_client(s3_env.app, raise_app_exceptions=False) as ac:
         org_id, project_id, rev_id = await _create_org_project_revision(ac)
-        job_id, _, worker_token = await _setup_claimed_self_hosted_job(
+        job_id, _, worker_token, fencing_token = await _setup_claimed_self_hosted_job(
             ac, org_id, project_id, rev_id
         )
         with monkeypatch.context() as mp:
@@ -936,7 +944,7 @@ async def test_worker_artifact_db_commit_failure_deletes_s3_object_offloop(
                 f"/api/v1/workers/jobs/{job_id}/artifacts",
                 files={"file": ("report.json", b'{"ok":false}\n', "application/json")},
                 data={"artifact_type": "reference_report"},
-                headers={"X-Worker-Token": worker_token},
+                headers={"X-Worker-Token": worker_token, "X-Job-Fencing-Token": fencing_token},
             )
 
     assert res.status_code == 500, res.text
@@ -1394,7 +1402,7 @@ async def test_authz_and_validation_reject_before_put_object(s3_env: _S3TestCont
         )
         assert sealed_res.status_code == 201, sealed_res.text
         job_rev_id = str(sealed_res.json()["id"])
-        job_id, _, _worker_a_token = await _setup_claimed_self_hosted_job(
+        job_id, _, _worker_a_token, _fencing_token = await _setup_claimed_self_hosted_job(
             owner_ac, org_a_id, proj_a_id, job_rev_id
         )
 

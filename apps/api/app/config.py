@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -83,8 +84,18 @@ class Settings(BaseSettings):
 
     def validate_production_safety(self) -> None:
         if self.env == "production":
-            if len(self.jwt_secret_key) < 32 or "insecure" in self.jwt_secret_key:
-                raise RuntimeError("VLSI_JWT_SECRET_KEY must be a >=32-char secret in production")
+            jwt_lower = self.jwt_secret_key.lower()
+            if (
+                len(self.jwt_secret_key) < 32
+                or len(set(self.jwt_secret_key)) < 12
+                or any(
+                    marker in jwt_lower
+                    for marker in ("insecure", "replace-with", "change-me", "dev-only")
+                )
+            ):
+                raise RuntimeError(
+                    "VLSI_JWT_SECRET_KEY must be a >=32-char high-entropy secret in production"
+                )
             if self.jwt_algorithm not in ("HS256", "HS384", "HS512"):
                 raise RuntimeError("VLSI_JWT_ALGORITHM must be a strong HMAC algorithm")
             if not self.cookie_secure:
@@ -93,14 +104,39 @@ class Settings(BaseSettings):
                 raise RuntimeError("VLSI_DEBUG must be false in production")
             if not self.enforce_csrf_header:
                 raise RuntimeError("VLSI_ENFORCE_CSRF_HEADER must be true in production")
+            if self.celery_task_always_eager:
+                raise RuntimeError("VLSI_CELERY_TASK_ALWAYS_EAGER must be false in production")
+            if self.event_bus_backend != "redis":
+                raise RuntimeError("VLSI_EVENT_BUS_BACKEND must be 'redis' in production")
+            if self.reference_execution_mode != "docker":
+                raise RuntimeError("VLSI_REFERENCE_EXECUTION_MODE must be 'docker' in production")
             if self.storage_backend != "s3":
                 raise RuntimeError("VLSI_STORAGE_BACKEND must be 's3' in production")
-            if "minioadmin" in self.s3_secret_key or "dev_password" in self.s3_secret_key:
+            if self.s3_access_key == "minioadmin":
+                raise RuntimeError("VLSI_S3_ACCESS_KEY must be replaced in production")
+            if (
+                "minioadmin" in self.s3_secret_key.lower()
+                or "dev_password" in self.s3_secret_key.lower()
+            ):
                 raise RuntimeError("VLSI_S3_SECRET_KEY must be replaced in production")
             if "vlsi_dev_password" in self.database_url:
                 raise RuntimeError("VLSI_DATABASE_URL must not use default dev password")
             if "replace-in-prod" in self.worker_bootstrap_token:
                 raise RuntimeError("VLSI_WORKER_BOOTSTRAP_TOKEN must be replaced in production")
+            for env_name, raw_url in (
+                ("VLSI_REDIS_URL", self.redis_url),
+                ("VLSI_CELERY_BROKER_URL", self.celery_broker_url),
+                ("VLSI_CELERY_RESULT_BACKEND", self.celery_result_backend),
+            ):
+                parsed = urlparse(raw_url)
+                if parsed.scheme.lower() in ("redis", "rediss") and not parsed.password:
+                    raise RuntimeError(f"{env_name} must include a password in production")
+                if "vlsi_redis_dev_password" in raw_url:
+                    raise RuntimeError(f"{env_name} must not use default dev password")
+            if any(origin.strip() == "*" for origin in self.cors_origins):
+                raise RuntimeError("VLSI_CORS_ORIGINS must not contain '*' in production")
+            if any(host.strip() == "*" for host in self.trusted_hosts):
+                raise RuntimeError("VLSI_TRUSTED_HOSTS must not contain '*' in production")
 
 
 @lru_cache(maxsize=1)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import uuid
 from collections.abc import Collection
 from datetime import timedelta
@@ -9,9 +11,10 @@ from typing import Any, cast
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.database import utcnow
 from app.errors import AppError
 from app.models import (
@@ -38,6 +41,49 @@ from app.services.storage import (
     get_storage,
 )
 from vlsi_worker_common.security import redact_sensitive_text, validate_reference_task
+
+
+def is_unique_constraint_violation(
+    exc: IntegrityError,
+    constraint_name: str,
+    sqlite_needle: str | None = None,
+) -> bool:
+    """Return True only when an IntegrityError matches the target unique constraint."""
+    orig = exc.orig
+    if orig is None:
+        return False
+    pgcode = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if pgcode is not None:
+        return pgcode == "23505" and constraint == constraint_name
+    if sqlite_needle:
+        return sqlite_needle in str(orig)
+    return False
+
+
+def compute_job_fencing_token(job: EdaJob, settings: Settings | None = None) -> str:
+    """Compute an HMAC-SHA256 fencing token bound to a specific job claim."""
+    cfg = settings or get_settings()
+    claimed_iso = job.claimed_at.isoformat() if job.claimed_at else ""
+    raw_message = f"vlsi:job-fence:{job.id}:{job.worker_id}:{job.retry_count}:{claimed_iso}"
+    return hmac.new(
+        cfg.jwt_secret_key.encode("utf-8"),
+        raw_message.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_job_fencing_token(
+    job: EdaJob,
+    token: str | None,
+    settings: Settings | None = None,
+) -> bool:
+    """Verify a worker-supplied fencing token in constant time."""
+    if not token:
+        return False
+    expected = compute_job_fencing_token(job, settings=settings)
+    return hmac.compare_digest(expected.encode("utf-8"), token.encode("utf-8"))
 
 
 def _next_sequence_number(db: Session, job_id: uuid.UUID) -> int:
@@ -72,6 +118,7 @@ def append_job_event(
     emit_job_ws_event(
         job_id=str(job.id),
         org_id=str(job.organization_id),
+        project_id=str(job.project_id),
         event=event_type.value,
         status=job.status.value,
         sequence_number=event.sequence_number,
@@ -164,8 +211,25 @@ def submit_job(
         timeout_seconds=timeout_seconds,
         queued_at=utcnow(),
     )
-    db.add(job)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(job)
+            db.flush()
+    except IntegrityError as exc:
+        if idempotency_key and is_unique_constraint_violation(
+            exc,
+            "uq_job_project_idempotency",
+            "UNIQUE constraint failed: eda_jobs.project_id, eda_jobs.idempotency_key",
+        ):
+            existing = db.execute(
+                select(EdaJob).where(
+                    EdaJob.project_id == project.id,
+                    EdaJob.idempotency_key == idempotency_key,
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing, True
+        raise
 
     append_job_event(
         db,
@@ -307,6 +371,8 @@ def _atomic_claim_job(
 
 def claim_next_job(db: Session, worker: Worker) -> EdaJob | None:
     """Atomically claim the oldest eligible QUEUED job for a worker."""
+    if worker.status in (WorkerStatus.OFFLINE, WorkerStatus.DRAINING):
+        return None
     # Filter eligibility in SQL before LIMIT so ineligible rows never starve later jobs.
     # Future PG optimization: consider a partial functional index on
     # (status, organization_id, CAST((payload_json ->> 'target_worker_type') AS VARCHAR),
@@ -479,6 +545,7 @@ def recover_stale_jobs_and_workers(
             Worker.last_heartbeat_at.is_not(None),
             Worker.last_heartbeat_at < hb_cutoff,
         )
+        .order_by(Worker.id.asc())
         .execution_options(populate_existing=True)
     )
     if org_id_set is not None:
@@ -512,6 +579,7 @@ def recover_stale_jobs_and_workers(
     )
     if org_id_set is not None:
         active_jobs_query = active_jobs_query.where(EdaJob.organization_id.in_(org_id_set))
+    active_jobs_query = active_jobs_query.order_by(EdaJob.id.asc())
     active_jobs = db.execute(active_jobs_query).scalars().all()
     for candidate_job in active_jobs:
         # Re-read under row lock on PG so recovery cannot overwrite a job that just completed.
@@ -752,6 +820,8 @@ def execute_reference_job_inline(
     if job is None:
         db.commit()
         return claimed
+    job_org_id = job.organization_id
+    job_project_id = job.project_id
     revision_id = revision.id
     manifest = revision.manifest_json or {}
     manifest_hash = revision.manifest_hash
@@ -765,31 +835,73 @@ def execute_reference_job_inline(
     )
     db.commit()
 
-    storage = get_storage()
-    files = (
-        db.execute(
-            select(SourceFile)
-            .where(SourceFile.revision_id == revision_id)
-            .order_by(SourceFile.relative_path)
-        )
-        .scalars()
-        .all()
-    )
+    file_rows = db.execute(
+        select(SourceFile.relative_path, SourceFile.storage_key)
+        .where(SourceFile.revision_id == revision_id)
+        .order_by(SourceFile.relative_path)
+    ).all()
     # Close read transaction before staging/executing so no idle-in-transaction lock stays open.
     db.commit()
-    staged: dict[str, bytes] = {}
-    for sf in files:
-        staged[sf.relative_path] = storage.get_bytes(sf.storage_key)
 
-    result = run_manifest_digest(
-        job_id=str(job_id),
-        revision_id=str(revision_id),
-        manifest=manifest,
-        manifest_hash=manifest_hash,
-        staged_files=staged,
-        task_name=task_name,
-        isolation_mode="restricted_local",
-    )
+    preuploaded: tuple[uuid.UUID, StoredObject] | None = None
+    try:
+        storage = get_storage()
+        staged: dict[str, bytes] = {}
+        for rel_path, storage_key in file_rows:
+            staged[rel_path] = storage.get_bytes(storage_key)
+
+        result = run_manifest_digest(
+            job_id=str(job_id),
+            revision_id=str(revision_id),
+            manifest=manifest,
+            manifest_hash=manifest_hash,
+            staged_files=staged,
+            task_name=task_name,
+            isolation_mode="restricted_local",
+        )
+
+        if result.success and result.artifact_bytes is not None:
+            if len(result.artifact_bytes) > get_settings().max_upload_bytes:
+                raise AppError(
+                    413,
+                    "ARTIFACT_TOO_LARGE",
+                    f"Artifact exceeds maximum size of {get_settings().max_upload_bytes} bytes",
+                )
+            artifact_id = uuid.uuid4()
+            art_key = build_artifact_storage_key(job_org_id, job_project_id, job_id, artifact_id)
+            stored_artifact = storage.put_bytes(art_key, result.artifact_bytes, "application/json")
+            preuploaded = (artifact_id, stored_artifact)
+    except Exception as exc:
+        locked_job = _lock_job(db, job_id)
+        if not _is_fenced_owner(
+            locked_job,
+            expected_status=JobStatus.RUNNING,
+            owner_id=owner_id,
+            claim_retry_count=claim_retry_count,
+            claim_claimed_at=claim_claimed_at,
+        ):
+            db.commit()
+            return locked_job if locked_job is not None else job
+        assert locked_job is not None
+        err_msg = f"Execution failed: {type(exc).__name__}"
+        append_job_event(
+            db,
+            locked_job,
+            event_type=JobEventType.LOG,
+            level=LogLevel.ERROR,
+            message=err_msg,
+            worker_id=owner_id,
+        )
+        transition_job_status(
+            db,
+            locked_job,
+            target_status=JobStatus.FAILED,
+            worker_id=owner_id,
+            error_code="REFERENCE_EXECUTION_FAILED",
+            error_message=err_msg,
+        )
+        db.commit()
+        return locked_job
 
     locked_job = _lock_job(db, job_id)
     if not _is_fenced_owner(
@@ -800,56 +912,59 @@ def execute_reference_job_inline(
         claim_claimed_at=claim_claimed_at,
     ):
         db.commit()
+        if preuploaded is not None:
+            get_storage().delete_object_checked(preuploaded[1].key)
         return locked_job if locked_job is not None else job
     assert locked_job is not None
 
-    for line in result.logs:
-        append_job_event(
-            db,
-            locked_job,
-            event_type=JobEventType.LOG,
-            level=LogLevel.ERROR if line.startswith("ERROR:") else LogLevel.INFO,
-            message=line,
-            worker_id=owner_id,
-        )
-
-    stored_artifact_key: str | None = None
-    if result.success and result.artifact_bytes is not None:
-        stored_art = store_job_artifact(
-            db,
-            job=locked_job,
-            name=result.artifact_name,
-            data=result.artifact_bytes,
-            content_type="application/json",
-            artifact_type="reference_report",
-            metadata_json={
-                "task": result.summary.get("task"),
-                "isolation_mode": "restricted_local",
-            },
-        )
-        stored_artifact_key = stored_art.storage_key
-        transition_job_status(
-            db,
-            locked_job,
-            target_status=JobStatus.SUCCESS,
-            worker_id=owner_id,
-            result_json=result.summary,
-        )
-    else:
-        transition_job_status(
-            db,
-            locked_job,
-            target_status=JobStatus.FAILED,
-            worker_id=owner_id,
-            error_code="REFERENCE_EXECUTION_FAILED",
-            error_message=result.error_message or "Reference task failed",
-            result_json=result.summary,
-        )
     try:
+        for line in result.logs:
+            append_job_event(
+                db,
+                locked_job,
+                event_type=JobEventType.LOG,
+                level=LogLevel.ERROR if line.startswith("ERROR:") else LogLevel.INFO,
+                message=line,
+                worker_id=owner_id,
+            )
+
+        if result.success and result.artifact_bytes is not None and preuploaded is not None:
+            artifact_id, stored_artifact = preuploaded
+            store_job_artifact(
+                db,
+                job=locked_job,
+                name=result.artifact_name,
+                data=result.artifact_bytes,
+                content_type="application/json",
+                artifact_type="reference_report",
+                metadata_json={
+                    "task": result.summary.get("task"),
+                    "isolation_mode": "restricted_local",
+                },
+                artifact_id=artifact_id,
+                stored=stored_artifact,
+            )
+            transition_job_status(
+                db,
+                locked_job,
+                target_status=JobStatus.SUCCESS,
+                worker_id=owner_id,
+                result_json=result.summary,
+            )
+        else:
+            transition_job_status(
+                db,
+                locked_job,
+                target_status=JobStatus.FAILED,
+                worker_id=owner_id,
+                error_code="REFERENCE_EXECUTION_FAILED",
+                error_message=result.error_message or "Reference task failed",
+                result_json=result.summary,
+            )
         db.commit()
     except Exception:
         db.rollback()
-        if stored_artifact_key is not None:
-            get_storage().delete_object_checked(stored_artifact_key)
+        if preuploaded is not None:
+            get_storage().delete_object_checked(preuploaded[1].key)
         raise
     return locked_job

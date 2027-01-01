@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from reference_worker.task import ReferenceExecutionResult
-from vlsi_worker_common.security import compute_bytes_sha256, safe_join_within
+from vlsi_worker_common.security import (
+    compute_bytes_sha256,
+    normalize_relative_path,
+    safe_join_within,
+)
 
 MAX_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MiB cap
 
@@ -42,6 +46,13 @@ class ContainerManager:
         staged_files: dict[str, bytes],
         task_name: str,
     ) -> ReferenceExecutionResult:
+        normalized_staged: dict[str, bytes] = {}
+        for rel_path, data in staged_files.items():
+            norm_path = normalize_relative_path(rel_path)
+            if norm_path in normalized_staged:
+                raise ValueError(f"Duplicate normalized staged path: '{norm_path}'")
+            normalized_staged[norm_path] = data
+
         import docker  # imported lazily so environments without Docker stay testable
 
         client = docker.from_env()
@@ -53,8 +64,8 @@ class ContainerManager:
             files_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
 
-            for rel_path, data in sorted(staged_files.items()):
-                target = safe_join_within(files_dir, rel_path)
+            for norm_path, data in sorted(normalized_staged.items()):
+                target = safe_join_within(files_dir, norm_path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
 

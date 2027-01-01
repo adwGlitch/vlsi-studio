@@ -6,6 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -36,6 +37,7 @@ from app.services.celery_app import enqueue_reference_job
 from app.services.job_service import (
     execute_reference_job_inline,
     is_cloud_dispatch_target,
+    is_unique_constraint_violation,
     submit_job,
     transition_job_status,
 )
@@ -69,34 +71,60 @@ def create_job(
     if revision.project_id != project.id:
         raise AppError(403, "FORBIDDEN", "Revision does not belong to the authorized project")
 
-    job, is_replay = submit_job(
-        db,
-        project=project,
-        revision=revision,
-        user_id=current_user.id,
-        job_type=body.job_type,
-        idempotency_key=body.idempotency_key,
-        timeout_seconds=body.timeout_seconds,
-        config_json=body.config_json,
-        target_worker_type=body.target_worker_type,
-    )
+    project_id = project.id
+    org_id = project.organization_id
+    revision_id = revision.id
+    user_id = current_user.id
+
+    try:
+        job, is_replay = submit_job(
+            db,
+            project=project,
+            revision=revision,
+            user_id=user_id,
+            job_type=body.job_type,
+            idempotency_key=body.idempotency_key,
+            timeout_seconds=body.timeout_seconds,
+            config_json=body.config_json,
+            target_worker_type=body.target_worker_type,
+        )
+        if not is_replay:
+            record_audit_log(
+                db,
+                action="job.submit",
+                resource_type="eda_job",
+                resource_id=job.id,
+                organization_id=org_id,
+                actor_user_id=user_id,
+                request=request,
+                details={"job_type": job.job_type.value, "revision_id": str(revision_id)},
+            )
+            db.commit()
+            db.refresh(job)
+    except IntegrityError as exc:
+        db.rollback()
+        if body.idempotency_key and is_unique_constraint_violation(
+            exc,
+            "uq_job_project_idempotency",
+            "UNIQUE constraint failed: eda_jobs.project_id, eda_jobs.idempotency_key",
+        ):
+            existing = db.execute(
+                select(EdaJob).where(
+                    EdaJob.project_id == project_id,
+                    EdaJob.idempotency_key == body.idempotency_key,
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise
+            job = existing
+            is_replay = True
+        else:
+            raise
+
     if is_replay:
         response.status_code = status.HTTP_200_OK
         response.headers["X-Idempotent-Replay"] = "true"
         return JobResponse.model_validate(job)
-
-    record_audit_log(
-        db,
-        action="job.submit",
-        resource_type="eda_job",
-        resource_id=job.id,
-        organization_id=project.organization_id,
-        actor_user_id=current_user.id,
-        request=request,
-        details={"job_type": job.job_type.value, "revision_id": str(revision.id)},
-    )
-    db.commit()
-    db.refresh(job)
 
     if is_cloud_dispatch_target(body.target_worker_type):
         if settings.celery_task_always_eager:

@@ -346,6 +346,7 @@ class WorkerClaimedJobPayload(BaseModel):
     manifest_hash: str | None
     manifest_json: dict[str, Any]
     files: list[dict[str, Any]]
+    fencing_token: str | None = None
 
 
 class ArtifactResponse(BaseModel):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -13,6 +14,7 @@ from app.models import OrganizationMember, PdkConfiguration, Role, User
 from app.schemas.contracts import PdkCreateRequest, PdkResponse
 from app.security.rbac import require_org_role
 from app.services.audit import record_audit_log
+from app.services.job_service import is_unique_constraint_violation
 
 router = APIRouter(prefix="/pdks", tags=["pdks"])
 
@@ -83,17 +85,29 @@ def create_pdk(
         is_local_only=body.is_local_only,
         config_json=body.config_json,
     )
-    db.add(pdk)
-    record_audit_log(
-        db,
-        action="pdk.create",
-        resource_type="pdk",
-        resource_id=body.slug,
-        organization_id=body.organization_id,
-        actor_user_id=current_user.id,
-        request=request,
-        details={"is_private": body.is_private, "is_local_only": body.is_local_only},
-    )
-    db.commit()
+    try:
+        db.add(pdk)
+        record_audit_log(
+            db,
+            action="pdk.create",
+            resource_type="pdk",
+            resource_id=body.slug,
+            organization_id=body.organization_id,
+            actor_user_id=current_user.id,
+            request=request,
+            details={"is_private": body.is_private, "is_local_only": body.is_local_only},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            "uq_pdk_org_slug",
+            "UNIQUE constraint failed: pdk_configurations.organization_id, pdk_configurations.slug",
+        ):
+            raise AppError(
+                409, "PDK_EXISTS", f"PDK slug '{body.slug}' already exists in this organization"
+            ) from exc
+        raise
     db.refresh(pdk)
     return PdkResponse.model_validate(pdk)

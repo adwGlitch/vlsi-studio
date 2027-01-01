@@ -673,4 +673,76 @@ describe("VlsiApiClient authentication refresh", () => {
     await expect(client.me()).resolves.toEqual(SAMPLE_USER);
     expect(countRefreshCalls(calls)).toBe(2);
   });
+
+  it("refreshes and retries fetchFileContent and fetchArtifactContent on 401 without looping", async () => {
+    let accessValid = false;
+    const { client, calls } = makeClient((call) => {
+      if (call.path === "/files/file-1/download") {
+        return accessValid
+          ? new Response("module top; endmodule\n", {
+              status: 200,
+              headers: { "X-Content-SHA256": "deadbeef" },
+            })
+          : unauthorizedResponse();
+      }
+      if (call.path === "/artifacts/art-1/download") {
+        return accessValid
+          ? new Response('{"task":"manifest_digest"}', { status: 200 })
+          : unauthorizedResponse();
+      }
+      if (call.path === "/auth/refresh") {
+        accessValid = true;
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+
+    await expect(client.fetchFileContent("file-1")).resolves.toEqual({
+      content: "module top; endmodule\n",
+      sha256: "deadbeef",
+    });
+    accessValid = false;
+    await expect(client.fetchArtifactContent("art-1")).resolves.toEqual({
+      content: '{"task":"manifest_digest"}',
+      sha256: null,
+    });
+    expect(countRefreshCalls(calls)).toBe(2);
+
+    // When /auth/refresh also returns 401, no infinite retry loop occurs.
+    const { client: failClient, calls: failCalls } = makeClient((call) => {
+      if (call.path === "/files/file-2/download") return unauthorizedResponse("Expired");
+      if (call.path === "/auth/refresh") return unauthorizedResponse("Refresh invalid");
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+    await expect(failClient.fetchFileContent("file-2")).rejects.toMatchObject({
+      name: "VlsiApiError",
+      status: 401,
+      message: "Expired",
+    });
+    expect(countRefreshCalls(failCalls)).toBe(1);
+    expect(failCalls.filter((c) => c.path === "/files/file-2/download")).toHaveLength(1);
+  });
+
+  it("ignores in-flight refresh during fetchFileContent when logout() bumps authEpoch", async () => {
+    const refreshStarted = createDeferred<void>();
+    const refreshGate = createDeferred<Response>();
+
+    const { client, calls } = makeClient((call) => {
+      if (call.path === "/files/file-3/download") return unauthorizedResponse("Expired");
+      if (call.path === "/auth/refresh") {
+        refreshStarted.resolve();
+        return refreshGate.promise;
+      }
+      if (call.path === "/auth/logout") return new Response(null, { status: 204 });
+      throw new Error(`Unexpected call: ${call.method} ${call.path}`);
+    });
+
+    const downloadPromise = client.fetchFileContent("file-3");
+    await refreshStarted.promise;
+    await client.logout();
+    refreshGate.resolve(new Response(null, { status: 204 }));
+
+    await expect(downloadPromise).rejects.toMatchObject({ name: "VlsiApiError", status: 401 });
+    expect(calls.filter((c) => c.path === "/files/file-3/download")).toHaveLength(1);
+  });
 });

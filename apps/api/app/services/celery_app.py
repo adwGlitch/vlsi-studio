@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import uuid
@@ -11,7 +12,7 @@ from typing import Any
 
 import redis
 from celery import Celery
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.config import get_settings
 from app.database import get_session_factory, utcnow
@@ -31,9 +32,16 @@ STORAGE_CLEANUP_LOCK_KEY = "vlsi:storage_cleanup:lock"
 RECOVERY_LAST_RUN_KEY = "vlsi:recovery:last_run"
 STRANDED_JOB_REENQUEUE_PREFIX = "vlsi:job:reenqueue:"
 STRANDED_JOB_SCAN_LIMIT = 50
+STRANDED_JOB_MAX_INSPECT = 250
 _RELEASE_LOCK_LUA = (
     'if redis.call("get", KEYS[1]) == ARGV[1] then '
     'return redis.call("del", KEYS[1]) '
+    "else return 0 end"
+)
+_RECORD_HEARTBEAT_LUA = (
+    'if redis.call("get", KEYS[1]) == ARGV[1] then '
+    'redis.call("set", KEYS[2], ARGV[2], "EX", tonumber(ARGV[3])) '
+    "return 1 "
     "else return 0 end"
 )
 
@@ -116,6 +124,9 @@ def recover_stale_task() -> dict[str, int]:
             )
             if not acquired:
                 logger.info("Skipping overlapping stale recovery tick; lock is held")
+                with contextlib.suppress(Exception):
+                    redis_client.close()
+                redis_client = None
                 return skipped_summary
             lock_acquired = True
         except Exception as exc:
@@ -146,6 +157,7 @@ def recover_stale_task() -> dict[str, int]:
                     EdaJob.id.in_(requeued_ids)
                 )
             ).all()
+            db.commit()
             row_by_id = {row.id: row for row in rows}
             for jid in requeued_ids:
                 row = row_by_id.get(jid)
@@ -158,62 +170,107 @@ def recover_stale_task() -> dict[str, int]:
                 )
                 if is_cloud_dispatch_target(desired_type):
                     enqueue_reference_job(jid)
-            db.commit()
 
         # Re-enqueue stranded QUEUED cloud/unpinned jobs (e.g., failed initial publish
-        # during a transient Redis outage) with a bounded per-job Redis NX cooldown.
+        # during a transient Redis outage) with keyset pagination and bounded cooldowns.
         if redis_client is not None:
             cooldown_seconds = max(cfg.job_lease_seconds, 120)
+            failure_cooldown_seconds = min(cooldown_seconds, 15)
             stranded_cutoff = utcnow() - timedelta(seconds=cooldown_seconds)
+            cursor_queued_at: datetime | None = None
+            cursor_id: uuid.UUID | None = None
+            attempted = 0
+            inspected = 0
             try:
-                stranded_rows = db.execute(
-                    select(EdaJob.id, EdaJob.payload_json)
-                    .where(
-                        EdaJob.status == JobStatus.QUEUED,
-                        EdaJob.worker_id.is_(None),
-                        EdaJob.queued_at <= stranded_cutoff,
-                        _target_worker_type_clause(WorkerType.CLOUD),
-                    )
-                    .order_by(EdaJob.queued_at.asc(), EdaJob.id.asc())
-                    .limit(STRANDED_JOB_SCAN_LIMIT)
-                ).all()
-                for srow in stranded_rows:
-                    desired_type = (
-                        srow.payload_json.get("target_worker_type")
-                        if isinstance(srow.payload_json, dict)
-                        else None
-                    )
-                    if not is_cloud_dispatch_target(desired_type):
-                        continue
-                    cooldown_key = f"{STRANDED_JOB_REENQUEUE_PREFIX}{srow.id}"
-                    try:
-                        acquired = redis_client.set(
-                            cooldown_key,
-                            "1",
-                            nx=True,
-                            ex=cooldown_seconds,
+                while attempted < STRANDED_JOB_SCAN_LIMIT and inspected < STRANDED_JOB_MAX_INSPECT:
+                    batch_limit = min(STRANDED_JOB_SCAN_LIMIT, STRANDED_JOB_MAX_INSPECT - inspected)
+                    stmt = (
+                        select(EdaJob.id, EdaJob.queued_at, EdaJob.payload_json)
+                        .where(
+                            EdaJob.status == JobStatus.QUEUED,
+                            EdaJob.worker_id.is_(None),
+                            EdaJob.queued_at <= stranded_cutoff,
+                            _target_worker_type_clause(WorkerType.CLOUD),
                         )
-                    except Exception as exc:
-                        logger.warning(
-                            "Skipping stranded job %s re-enqueue cooldown check (%s)",
-                            srow.id,
-                            type(exc).__name__,
+                        .order_by(EdaJob.queued_at.asc(), EdaJob.id.asc())
+                        .limit(batch_limit)
+                    )
+                    if cursor_queued_at is not None and cursor_id is not None:
+                        same_ts = and_(EdaJob.queued_at == cursor_queued_at, EdaJob.id > cursor_id)
+                        stmt = stmt.where(or_(EdaJob.queued_at > cursor_queued_at, same_ts))
+                    batch = db.execute(stmt).all()
+                    db.commit()
+                    if not batch:
+                        break
+                    for srow in batch:
+                        inspected += 1
+                        cursor_queued_at = srow.queued_at
+                        cursor_id = srow.id
+                        desired_type = (
+                            srow.payload_json.get("target_worker_type")
+                            if isinstance(srow.payload_json, dict)
+                            else None
                         )
-                        continue
-                    if acquired:
-                        enqueue_reference_job(srow.id)
-                db.commit()
+                        if not is_cloud_dispatch_target(desired_type):
+                            continue
+                        cooldown_key = f"{STRANDED_JOB_REENQUEUE_PREFIX}{srow.id}"
+                        try:
+                            in_cooldown = redis_client.get(cooldown_key) is not None
+                        except Exception as exc:
+                            logger.warning(
+                                "Skipping stranded job %s re-enqueue cooldown check (%s)",
+                                srow.id,
+                                type(exc).__name__,
+                            )
+                            continue
+                        if in_cooldown:
+                            continue
+                        attempted += 1
+                        ok = enqueue_reference_job(srow.id)
+                        ttl = cooldown_seconds if ok is not False else failure_cooldown_seconds
+                        try:
+                            redis_client.set(cooldown_key, "1", nx=True, ex=ttl)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to set re-enqueue cooldown for job %s (%s)",
+                                srow.id,
+                                type(exc).__name__,
+                            )
+                        if attempted >= STRANDED_JOB_SCAN_LIMIT:
+                            break
             except Exception as exc:
                 db.rollback()
                 logger.warning("Stranded queued job scan failed (%s)", type(exc).__name__)
 
+        if redis_client is not None and lock_token is not None:
+            heartbeat = {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "skipped": 0,
+                "summary": summary,
+                "storage_cleanup": {"scheduled": 1},
+            }
+            heartbeat_ttl = max(cfg.recovery_interval_seconds * 6, 86400)
+            try:
+                redis_client.eval(
+                    _RECORD_HEARTBEAT_LUA,
+                    2,
+                    RECOVERY_LOCK_KEY,
+                    RECOVERY_LAST_RUN_KEY,
+                    lock_token,
+                    json.dumps(heartbeat),
+                    str(heartbeat_ttl),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to record recovery heartbeat %s (%s)",
+                    RECOVERY_LAST_RUN_KEY,
+                    type(exc).__name__,
+                )
+            if lock_acquired:
+                _release_recovery_lock(redis_client, RECOVERY_LOCK_KEY, lock_token)
+                lock_acquired = False
+
         # Transaction 2: replay pending storage cleanups isolated from job recovery locks.
-        storage_cleanup: dict[str, int] = {
-            "cleanups_attempted": 0,
-            "cleanups_completed": 0,
-            "objects_deleted": 0,
-            "objects_failed": 0,
-        }
         cleanup_lock_token: str | None = None
         run_cleanup = True
         if redis_client is not None:
@@ -230,7 +287,10 @@ def recover_stale_task() -> dict[str, int]:
                 cleanup_lock_token = None
         if run_cleanup:
             try:
-                storage_cleanup = replay_pending_storage_cleanups(db)
+                if "limit" in inspect.signature(replay_pending_storage_cleanups).parameters:
+                    replay_pending_storage_cleanups(db, limit=5)
+                else:
+                    replay_pending_storage_cleanups(db)
                 db.commit()
             except Exception as exc:
                 db.rollback()
@@ -240,32 +300,6 @@ def recover_stale_task() -> dict[str, int]:
                     _release_recovery_lock(
                         redis_client, STORAGE_CLEANUP_LOCK_KEY, cleanup_lock_token
                     )
-
-        if redis_client is not None:
-            heartbeat = {
-                "timestamp": datetime.now(UTC).isoformat(),
-                "skipped": 0,
-                "summary": summary,
-                "storage_cleanup": storage_cleanup,
-            }
-            try:
-                still_owner = True
-                if lock_token is not None:
-                    held = redis_client.get(RECOVERY_LOCK_KEY)
-                    held_str = held.decode("utf-8") if isinstance(held, bytes) else held
-                    still_owner = held_str == lock_token
-                if still_owner:
-                    redis_client.set(
-                        RECOVERY_LAST_RUN_KEY,
-                        json.dumps(heartbeat),
-                        ex=max(cfg.recovery_interval_seconds * 6, 86400),
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to record recovery heartbeat %s (%s)",
-                    RECOVERY_LAST_RUN_KEY,
-                    type(exc).__name__,
-                )
         return summary
     finally:
         if lock_acquired and redis_client is not None and lock_token is not None:
@@ -276,15 +310,17 @@ def recover_stale_task() -> dict[str, int]:
                 redis_client.close()
 
 
-def enqueue_reference_job(job_id: uuid.UUID) -> None:
+def enqueue_reference_job(job_id: uuid.UUID) -> bool:
     """Dispatch a reference job to Celery when Redis broker is enabled; otherwise leave QUEUED."""
     cfg = get_settings()
     if cfg.celery_task_always_eager or cfg.event_bus_backend == "memory":
-        return
+        return True
     try:
         execute_reference_task.apply_async(args=[str(job_id)], retry=False)  # type: ignore[attr-defined]
+        return True
     except Exception as exc:
         # Leave job QUEUED without failing submit; recover_stale_task retries stranded jobs.
         logger.warning(
             "Celery enqueue failed for job %s (%s); job remains QUEUED", job_id, type(exc).__name__
         )
+        return False

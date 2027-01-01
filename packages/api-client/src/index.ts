@@ -119,6 +119,61 @@ export class VlsiApiClient {
     return this.refreshPromise;
   }
 
+  private async fetchWithAuthRetry(
+    url: string,
+    init: RequestInit = {},
+    allowRefresh = true,
+    _retried = false,
+  ): Promise<Response> {
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-Requested-With")) {
+      headers.set("X-Requested-With", "VLSI-Studio");
+    }
+    if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+
+    const reqEpoch = this.authEpoch;
+    const res = await this.fetchImpl(url, {
+      ...init,
+      headers,
+      credentials: "include",
+    });
+
+    if (res.status === 401 && allowRefresh && !_retried && reqEpoch === this.authEpoch) {
+      const refreshed = await this.tryRefresh();
+      if (refreshed && reqEpoch === this.authEpoch) {
+        return this.fetchWithAuthRetry(url, init, false, true);
+      }
+    }
+
+    return res;
+  }
+
+  private async throwApiError(res: Response, fallbackMessage?: string): Promise<never> {
+    let body: unknown = null;
+    try {
+      body = await res.json();
+    } catch {
+      // non-JSON response
+    }
+    const parsed = ApiErrorResponseSchema.safeParse(body);
+    if (parsed.success) {
+      throw new VlsiApiError(
+        res.status,
+        parsed.data.error.code,
+        parsed.data.error.message,
+        parsed.data.error.request_id,
+        parsed.data.error.details,
+      );
+    }
+    throw new VlsiApiError(
+      res.status,
+      `HTTP_${res.status}`,
+      fallbackMessage ?? (res.statusText || "Request failed"),
+    );
+  }
+
   private async request<T>(
     path: string,
     schema: z.ZodType<T, unknown>,
@@ -130,47 +185,15 @@ export class VlsiApiClient {
     const canonicalPath = rawPathOnly.replace(/\/+/g, "/").replace(/\/$/, "") || "/";
     const resolvedPath = new URL(canonicalPath, "http://localhost").pathname;
 
-    const headers = new Headers(init.headers);
-    if (!headers.has("X-Requested-With")) {
-      headers.set("X-Requested-With", "VLSI-Studio");
-    }
-    if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
-      headers.set("Content-Type", "application/json");
-    }
-
-    const reqEpoch = this.authEpoch;
-    const res = await this.fetchImpl(this.apiUrl(normalizedPath), {
-      ...init,
-      headers,
-      credentials: "include",
-    });
-
     const canRefreshPath = !resolvedPath.startsWith("/auth/") || resolvedPath === "/auth/me";
-    if (res.status === 401 && allowRefresh && canRefreshPath && reqEpoch === this.authEpoch) {
-      const refreshed = await this.tryRefresh();
-      if (refreshed && reqEpoch === this.authEpoch) {
-        return this.request(normalizedPath, schema, init, false);
-      }
-    }
+    const res = await this.fetchWithAuthRetry(
+      this.apiUrl(normalizedPath),
+      init,
+      allowRefresh && canRefreshPath,
+    );
 
     if (!res.ok) {
-      let body: unknown = null;
-      try {
-        body = await res.json();
-      } catch {
-        // non-JSON response
-      }
-      const parsed = ApiErrorResponseSchema.safeParse(body);
-      if (parsed.success) {
-        throw new VlsiApiError(
-          res.status,
-          parsed.data.error.code,
-          parsed.data.error.message,
-          parsed.data.error.request_id,
-          parsed.data.error.details,
-        );
-      }
-      throw new VlsiApiError(res.status, `HTTP_${res.status}`, res.statusText || "Request failed");
+      await this.throwApiError(res);
     }
 
     if (res.status === 204) {
@@ -376,18 +399,24 @@ export class VlsiApiClient {
     return this.request(`/files/${fileId}`, SourceFileSchema);
   }
 
-  async fetchFileContent(fileId: string): Promise<{ content: string; sha256: string | null }> {
-    const res = await this.fetchImpl(this.apiUrl(`/files/${fileId}/download`), {
-      credentials: "include",
+  private async fetchTextContent(
+    path: string,
+    errorMessage: string,
+  ): Promise<{ content: string; sha256: string | null }> {
+    const res = await this.fetchWithAuthRetry(this.apiUrl(path), {
       headers: { "X-Requested-With": "VLSI-Studio" },
     });
     if (!res.ok) {
-      throw new VlsiApiError(res.status, `HTTP_${res.status}`, "Failed to download file");
+      await this.throwApiError(res, errorMessage);
     }
     return {
       content: await res.text(),
       sha256: res.headers.get("X-Content-SHA256"),
     };
+  }
+
+  async fetchFileContent(fileId: string): Promise<{ content: string; sha256: string | null }> {
+    return this.fetchTextContent(`/files/${fileId}/download`, "Failed to download file");
   }
 
   fileDownloadUrl(fileId: string): string {
@@ -452,17 +481,10 @@ export class VlsiApiClient {
   async fetchArtifactContent(
     artifactId: string,
   ): Promise<{ content: string; sha256: string | null }> {
-    const res = await this.fetchImpl(this.apiUrl(`/artifacts/${artifactId}/download`), {
-      credentials: "include",
-      headers: { "X-Requested-With": "VLSI-Studio" },
-    });
-    if (!res.ok) {
-      throw new VlsiApiError(res.status, `HTTP_${res.status}`, "Failed to download artifact");
-    }
-    return {
-      content: await res.text(),
-      sha256: res.headers.get("X-Content-SHA256"),
-    };
+    return this.fetchTextContent(
+      `/artifacts/${artifactId}/download`,
+      "Failed to download artifact",
+    );
   }
 
   // Workers

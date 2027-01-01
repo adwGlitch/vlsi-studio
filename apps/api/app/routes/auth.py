@@ -9,6 +9,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -21,6 +22,7 @@ from app.schemas.contracts import LoginRequest, RegisterRequest, UserResponse
 from app.security.passwords import generate_opaque_token, hash_password, hash_token, verify_password
 from app.security.tokens import clear_auth_cookies, create_access_token, set_auth_cookies
 from app.services.audit import record_audit_log
+from app.services.job_service import is_unique_constraint_violation
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -28,6 +30,15 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
     return slug[:60] or "workspace"
+
+
+def _is_duplicate_email_error(exc: IntegrityError) -> bool:
+    sqlite_needle = "UNIQUE constraint failed: users.email"
+    return (
+        is_unique_constraint_violation(exc, "ix_users_email", sqlite_needle)
+        or is_unique_constraint_violation(exc, "users_email_key", sqlite_needle)
+        or is_unique_constraint_violation(exc, "uq_users_email", sqlite_needle)
+    )
 
 
 def _issue_session(
@@ -76,34 +87,42 @@ def register(
         password_hash=hash_password(body.password),
         last_login_at=utcnow(),
     )
-    db.add(user)
-    db.flush()
+    try:
+        db.add(user)
+        db.flush()
 
-    # Provision a personal default organization owned by the newly registered user
-    base_slug = _slugify(body.full_name)
-    slug = f"{base_slug}-{str(uuid.uuid4())[:6]}"
-    org = Organization(
-        name=f"{body.full_name}'s Workspace",
-        slug=slug,
-        description="Default personal engineering workspace",
-        created_by=user.id,
-    )
-    db.add(org)
-    db.flush()
-    db.add(OrganizationMember(organization_id=org.id, user_id=user.id, role=Role.OWNER))
+        # Provision a personal default organization owned by the newly registered user
+        base_slug = _slugify(body.full_name)
+        slug = f"{base_slug}-{str(uuid.uuid4())[:6]}"
+        org = Organization(
+            name=f"{body.full_name}'s Workspace",
+            slug=slug,
+            description="Default personal engineering workspace",
+            created_by=user.id,
+        )
+        db.add(org)
+        db.flush()
+        db.add(OrganizationMember(organization_id=org.id, user_id=user.id, role=Role.OWNER))
 
-    _issue_session(db, response, user=user, request=request, settings=settings)
-    record_audit_log(
-        db,
-        action="auth.register",
-        resource_type="user",
-        resource_id=user.id,
-        organization_id=org.id,
-        actor_user_id=user.id,
-        request=request,
-        details={"email": user.email},
-    )
-    db.commit()
+        _issue_session(db, response, user=user, request=request, settings=settings)
+        record_audit_log(
+            db,
+            action="auth.register",
+            resource_type="user",
+            resource_id=user.id,
+            organization_id=org.id,
+            actor_user_id=user.id,
+            request=request,
+            details={"email": user.email},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if _is_duplicate_email_error(exc):
+            raise AppError(
+                409, "EMAIL_ALREADY_REGISTERED", "An account with this email already exists"
+            ) from exc
+        raise
     db.refresh(user)
     return UserResponse.model_validate(user)
 

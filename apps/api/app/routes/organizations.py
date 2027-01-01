@@ -7,6 +7,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -23,6 +24,7 @@ from app.schemas.contracts import (
 )
 from app.security.rbac import require_org_role
 from app.services.audit import record_audit_log
+from app.services.job_service import is_unique_constraint_violation
 
 router = APIRouter(prefix="/organizations", tags=["organizations"])
 
@@ -30,6 +32,15 @@ router = APIRouter(prefix="/organizations", tags=["organizations"])
 def _slugify(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     return slug[:100] or f"org-{str(uuid.uuid4())[:6]}"
+
+
+def _is_org_slug_conflict(exc: IntegrityError) -> bool:
+    sqlite_needle = "UNIQUE constraint failed: organizations.slug"
+    return (
+        is_unique_constraint_violation(exc, "ix_organizations_slug", sqlite_needle)
+        or is_unique_constraint_violation(exc, "organizations_slug_key", sqlite_needle)
+        or is_unique_constraint_violation(exc, "uq_organizations_slug", sqlite_needle)
+    )
 
 
 @router.post(
@@ -44,37 +55,61 @@ def create_organization(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> OrganizationResponse:
-    slug = body.slug or _slugify(body.name)
+    actor_user_id = current_user.id
+    base_slug = body.slug or _slugify(body.name)
+    slug = base_slug
     exists = db.execute(select(Organization).where(Organization.slug == slug)).scalar_one_or_none()
     if exists is not None:
         if body.slug is not None:
             raise AppError(409, "ORG_SLUG_TAKEN", f"Organization slug '{slug}' is already in use")
-        slug = f"{slug[:90]}-{str(uuid.uuid4())[:6]}"
+        slug = f"{base_slug[:90]}-{str(uuid.uuid4())[:6]}"
 
-    org = Organization(
-        name=body.name.strip(),
-        slug=slug,
-        description=body.description,
-        created_by=current_user.id,
-    )
-    db.add(org)
-    db.flush()
-    db.add(OrganizationMember(organization_id=org.id, user_id=current_user.id, role=Role.OWNER))
-    record_audit_log(
-        db,
-        action="organization.create",
-        resource_type="organization",
-        resource_id=org.id,
-        organization_id=org.id,
-        actor_user_id=current_user.id,
-        request=request,
-        details={"slug": slug},
-    )
-    db.commit()
-    db.refresh(org)
-    resp = OrganizationResponse.model_validate(org)
-    resp.my_role = Role.OWNER
-    return resp
+    max_attempts = 1 if body.slug is not None else 3
+    last_conflict: IntegrityError | None = None
+    for attempt in range(max_attempts):
+        if attempt > 0:
+            slug = f"{base_slug[:90]}-{str(uuid.uuid4())[:6]}"
+        org = Organization(
+            name=body.name.strip(),
+            slug=slug,
+            description=body.description,
+            created_by=actor_user_id,
+        )
+        try:
+            db.add(org)
+            db.flush()
+            db.add(
+                OrganizationMember(organization_id=org.id, user_id=actor_user_id, role=Role.OWNER)
+            )
+            record_audit_log(
+                db,
+                action="organization.create",
+                resource_type="organization",
+                resource_id=org.id,
+                organization_id=org.id,
+                actor_user_id=actor_user_id,
+                request=request,
+                details={"slug": slug},
+            )
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            if not _is_org_slug_conflict(exc):
+                raise
+            last_conflict = exc
+            if body.slug is not None:
+                raise AppError(
+                    409, "ORG_SLUG_TAKEN", f"Organization slug '{slug}' is already in use"
+                ) from exc
+        else:
+            db.refresh(org)
+            resp = OrganizationResponse.model_validate(org)
+            resp.my_role = Role.OWNER
+            return resp
+
+    raise AppError(
+        409, "ORG_SLUG_TAKEN", f"Organization slug '{slug}' is already in use"
+    ) from last_conflict
 
 
 @router.get("", response_model=PaginatedResponse[OrganizationResponse])
@@ -182,18 +217,33 @@ def add_organization_member(
         user_id=target_user.id,
         role=body.role,
     )
-    db.add(member)
-    record_audit_log(
-        db,
-        action="organization.member_add",
-        resource_type="organization_member",
-        resource_id=target_user.id,
-        organization_id=organization_id,
-        actor_user_id=current_user.id,
-        request=request,
-        details={"email": target_user.email, "role": body.role.value},
-    )
-    db.commit()
+    try:
+        db.add(member)
+        record_audit_log(
+            db,
+            action="organization.member_add",
+            resource_type="organization_member",
+            resource_id=target_user.id,
+            organization_id=organization_id,
+            actor_user_id=current_user.id,
+            request=request,
+            details={"email": target_user.email, "role": body.role.value},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            "uq_org_member_org_user",
+            (
+                "UNIQUE constraint failed: "
+                "organization_members.organization_id, organization_members.user_id"
+            ),
+        ):
+            raise AppError(
+                409, "MEMBER_ALREADY_EXISTS", "User is already a member of this organization"
+            ) from exc
+        raise
     db.refresh(member)
     return OrganizationMemberResponse(
         id=member.id,

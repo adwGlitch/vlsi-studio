@@ -56,14 +56,21 @@ class _FakeRedis:
         return 0
 
     def eval(self, _script: str, numkeys: int, *keys_and_args: str) -> int:
-        if numkeys != 1 or len(keys_and_args) != 2:
-            raise ValueError("Unexpected Lua eval arguments")
-        key, token = keys_and_args
-        if self.store.get(key) == token:
-            del self.store[key]
-            self.ttls.pop(key, None)
-            return 1
-        return 0
+        if numkeys == 1 and len(keys_and_args) == 2:
+            key, token = keys_and_args
+            if self.store.get(key) == token:
+                del self.store[key]
+                self.ttls.pop(key, None)
+                return 1
+            return 0
+        if numkeys == 2 and len(keys_and_args) == 5:
+            lock_key, hb_key, token, hb_val, ttl_str = keys_and_args
+            if self.store.get(lock_key) == token:
+                self.store[hb_key] = hb_val
+                self.ttls[hb_key] = int(ttl_str)
+                return 1
+            return 0
+        raise ValueError("Unexpected Lua eval arguments")
 
     def close(self) -> None:
         return None
@@ -573,5 +580,67 @@ def test_stranded_queued_job_reenqueue_respects_age_target_and_cooldown(
         celery_module.recover_stale_task()
         assert enqueued[-1] == created["aged_cloud"]
         assert len(enqueued) == len(expected_ids) + 1
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.integration
+def test_stranded_queued_cursor_pagination_and_failure_short_cooldown(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, project_id, revision_id = _create_sealed_project_revision(
+        client, email="cursor-pag@vlsi.example.com"
+    )
+    cooldown = max(get_settings().job_lease_seconds, 120)
+    short_cooldown = min(cooldown, 15)
+    base_time = utcnow() - timedelta(seconds=cooldown + 200)
+
+    # Create 56 aged QUEUED CLOUD jobs; first 55 are already in cooldown, 56th is fresh to dispatch.
+    job_ids: list[uuid.UUID] = []
+    for idx in range(56):
+        res = client.post(
+            "/api/v1/jobs",
+            json=_submit_job_payload(project_id, revision_id, "CLOUD"),
+            headers=CSRF_HEADERS,
+        )
+        assert res.status_code == 201, res.text
+        jid = uuid.UUID(res.json()["id"])
+        job_ids.append(jid)
+        db = get_session_factory()()
+        try:
+            job = db.get(EdaJob, jid)
+            assert job is not None
+            job.status = JobStatus.QUEUED
+            job.worker_id = None
+            job.queued_at = base_time + timedelta(seconds=idx)
+            db.commit()
+        finally:
+            db.close()
+
+    fake = _FakeRedis()
+    for jid in job_ids[:55]:
+        fake.set(f"{celery_module.STRANDED_JOB_REENQUEUE_PREFIX}{jid}", "1", nx=True, ex=cooldown)
+
+    monkeypatch.setenv("VLSI_EVENT_BUS_BACKEND", "redis")
+    monkeypatch.setenv("VLSI_CELERY_TASK_ALWAYS_EAGER", "false")
+    get_settings.cache_clear()
+    monkeypatch.setattr(redis.Redis, "from_url", classmethod(lambda cls, *_a, **_kw: fake))
+
+    enqueued: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        celery_module, "enqueue_reference_job", lambda jid: enqueued.append(jid) or True
+    )
+    try:
+        celery_module.recover_stale_task()
+        # Must paginate past all 55 cooled-down older jobs and dispatch job #56.
+        assert enqueued == [job_ids[55]]
+        k56 = f"{celery_module.STRANDED_JOB_REENQUEUE_PREFIX}{job_ids[55]}"
+        assert fake.ttls[k56] == cooldown
+
+        # When publish fails (returns False), cooldown uses short backoff instead of full 120s.
+        fake.delete(k56)
+        monkeypatch.setattr(celery_module, "enqueue_reference_job", lambda _jid: False)
+        celery_module.recover_stale_task()
+        assert fake.ttls[k56] == short_cooldown
     finally:
         get_settings.cache_clear()

@@ -23,6 +23,10 @@ def _channel_for_job(job_id: str) -> str:
     return f"vlsi:job:{job_id}"
 
 
+def _channel_for_project(project_id: str) -> str:
+    return f"vlsi:project:{project_id}"
+
+
 def _channel_for_org(org_id: str) -> str:
     return f"vlsi:org:{org_id}"
 
@@ -113,6 +117,7 @@ def emit_job_ws_event(
     level: str | None = None,
     message: str | None = None,
     payload: dict[str, Any] | None = None,
+    project_id: str | None = None,
 ) -> None:
     msg: dict[str, Any] = {
         "channel": "job",
@@ -125,7 +130,12 @@ def emit_job_ws_event(
         "payload": payload or {},
         "timestamp": datetime.now(UTC).isoformat(),
     }
-    event_bus.publish_sync([_channel_for_job(job_id), _channel_for_org(org_id)], msg)
+    channels = [_channel_for_job(job_id)]
+    if project_id:
+        channels.append(_channel_for_project(project_id))
+    else:
+        channels.append(_channel_for_org(org_id))
+    event_bus.publish_sync(channels, msg)
 
 
 def emit_worker_ws_event(
@@ -150,6 +160,10 @@ def emit_worker_ws_event(
 
 def job_channel(job_id: str) -> str:
     return _channel_for_job(job_id)
+
+
+def project_channel(project_id: str) -> str:
+    return _channel_for_project(project_id)
 
 
 def org_channel(org_id: str) -> str:

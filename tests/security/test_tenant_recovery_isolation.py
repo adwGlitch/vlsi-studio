@@ -27,7 +27,7 @@ from app.models import (
     WorkerType,
 )
 from app.security.passwords import hash_token
-from app.services.job_service import recover_stale_jobs_and_workers
+from app.services.job_service import compute_job_fencing_token, recover_stale_jobs_and_workers
 from app.services.storage import LocalStorageBackend
 
 
@@ -37,6 +37,7 @@ class OrgFixtures:
     worker_id: uuid.UUID
     worker_token: str
     job_id: uuid.UUID
+    fencing_token: str
 
 
 def _login(client: TestClient, email: str, password: str = "StrongPass#2026") -> None:
@@ -125,6 +126,8 @@ def _create_org_with_stale_worker_and_job(
         orm_job.started_at = now - timedelta(seconds=100)
         orm_job.lease_expires_at = now - timedelta(seconds=30)
         db.commit()
+        db.refresh(orm_job)
+        fencing_token = compute_job_fencing_token(orm_job)
     finally:
         db.close()
 
@@ -133,6 +136,7 @@ def _create_org_with_stale_worker_and_job(
         worker_id=worker_id,
         worker_token=worker_token,
         job_id=job_id,
+        fencing_token=fencing_token,
     )
 
 
@@ -520,11 +524,15 @@ def test_worker_upload_artifact_rechecks_ownership_and_terminal_state_after_read
 
         monkeypatch.setattr(UploadFile, "read", _read_with_race)
 
+        worker_headers = {
+            "X-Worker-Token": org.worker_token,
+            "X-Job-Fencing-Token": org.fencing_token,
+        }
         res = client.post(
             f"/api/v1/workers/jobs/{org.job_id}/artifacts",
             files={"file": ("report.json", b'{"ok": true}', "application/json")},
             data={"artifact_type": "reference_report"},
-            headers={"X-Worker-Token": org.worker_token},
+            headers=worker_headers,
         )
         assert mutated is True
         if mutation == "cancel":
@@ -549,12 +557,12 @@ def test_worker_upload_artifact_rechecks_ownership_and_terminal_state_after_read
         ev_res = client.post(
             f"/api/v1/workers/jobs/{org.job_id}/events",
             json={"event_type": "LOG", "level": "INFO", "message": "late log"},
-            headers={"X-Worker-Token": org.worker_token},
+            headers=worker_headers,
         )
         st_res = client.post(
             f"/api/v1/workers/jobs/{org.job_id}/status",
             json={"status": "SUCCESS", "result_json": {"late": True}},
-            headers={"X-Worker-Token": org.worker_token},
+            headers=worker_headers,
         )
         expected_status = 409 if mutation == "cancel" else 403
         expected_code = "JOB_TERMINAL" if mutation == "cancel" else "FORBIDDEN"
@@ -562,3 +570,139 @@ def test_worker_upload_artifact_rechecks_ownership_and_terminal_state_after_read
         assert ev_res.json()["error"]["code"] == expected_code
         assert st_res.status_code == expected_status, st_res.text
         assert st_res.json()["error"]["code"] == expected_code
+
+
+@pytest.mark.security
+def test_http_worker_aba_fencing_rejects_stale_same_worker_token(client: TestClient) -> None:
+    """Same worker W1 reclaiming after timeout gets a new token; attempt-0 token is rejected."""
+    register_and_login(client, "aba-fence@vlsi.example.com", "ABA Owner")
+    org_id = client.get("/api/v1/organizations").json()["items"][0]["id"]
+    proj = client.post(
+        "/api/v1/projects",
+        json={"organization_id": org_id, "name": "ABA Fence Chip"},
+        headers=CSRF_HEADERS,
+    ).json()
+    rev = client.post(
+        f"/api/v1/projects/{proj['id']}/revisions",
+        json={"label": "r1"},
+        headers=CSRF_HEADERS,
+    ).json()
+    up = client.post(
+        f"/api/v1/revisions/{rev['id']}/files",
+        files={"file": ("top.sv", b"module top; endmodule\n", "text/plain")},
+        data={"relative_path": "rtl/top.sv"},
+        headers=CSRF_HEADERS,
+    )
+    assert up.status_code == 201, up.text
+    file_id = up.json()["id"]
+    seal = client.post(f"/api/v1/revisions/{rev['id']}/seal", headers=CSRF_HEADERS)
+    assert seal.status_code == 200, seal.text
+
+    job = client.post(
+        "/api/v1/jobs",
+        json={
+            "project_id": proj["id"],
+            "revision_id": rev["id"],
+            "job_type": "REFERENCE",
+            "target_worker_type": "SELF_HOSTED",
+        },
+        headers=CSRF_HEADERS,
+    ).json()
+    job_id = job["id"]
+
+    prov = client.post(
+        "/api/v1/workers/provision",
+        json={"organization_id": org_id, "name": "aba-w1", "hostname": "aba-w1.local"},
+        headers=CSRF_HEADERS,
+    ).json()
+    w1_token = {"X-Worker-Token": prov["worker_token"]}
+    assert (
+        client.post(
+            "/api/v1/workers/register",
+            json={"name": "aba-w1", "hostname": "aba-w1.local"},
+            headers=w1_token,
+        ).status_code
+        == 200
+    )
+
+    claim_0 = client.post("/api/v1/workers/jobs/claim", headers=w1_token)
+    assert claim_0.status_code == 200, claim_0.text
+    token_0 = claim_0.json()["fencing_token"]
+    assert token_0
+
+    # Expire attempt 0 lease and recover -> requeues with retry_count=1.
+    db = get_session_factory()()
+    try:
+        orm_job = db.get(EdaJob, uuid.UUID(job_id))
+        assert orm_job is not None
+        orm_job.lease_expires_at = utcnow() - timedelta(seconds=30)
+        db.commit()
+    finally:
+        db.close()
+
+    rec = client.post("/api/v1/workers/recover", headers=CSRF_HEADERS)
+    assert rec.status_code == 200, rec.text
+    assert rec.json()["jobs_requeued"] == 1
+
+    # SAME worker W1 reclaims on retry_count=1 and receives distinct token_1.
+    claim_1 = client.post("/api/v1/workers/jobs/claim", headers=w1_token)
+    assert claim_1.status_code == 200, claim_1.text
+    token_1 = claim_1.json()["fencing_token"]
+    assert token_1 and token_1 != token_0
+
+    # Stale token_0 AND missing token must return 409 STALE_JOB_LEASE across all endpoints.
+    for bad_headers in (w1_token, {**w1_token, "X-Job-Fencing-Token": token_0}):
+        dl = client.get(f"/api/v1/workers/jobs/{job_id}/files/{file_id}", headers=bad_headers)
+        ev = client.post(
+            f"/api/v1/workers/jobs/{job_id}/events",
+            json={"event_type": "LOG", "level": "INFO", "message": "stale attempt 0"},
+            headers=bad_headers,
+        )
+        st = client.post(
+            f"/api/v1/workers/jobs/{job_id}/status",
+            json={"status": "RUNNING"},
+            headers=bad_headers,
+        )
+        art = client.post(
+            f"/api/v1/workers/jobs/{job_id}/artifacts",
+            files={"file": ("stale.json", b'{"stale":true}', "application/json")},
+            data={"artifact_type": "reference_report"},
+            headers=bad_headers,
+        )
+        for res in (dl, ev, st, art):
+            assert res.status_code == 409, res.text
+            assert res.json()["error"]["code"] == "STALE_JOB_LEASE"
+
+    # Attempt 1 with valid token_1 proceeds normally.
+    valid_headers = {**w1_token, "X-Job-Fencing-Token": token_1}
+    assert (
+        client.get(
+            f"/api/v1/workers/jobs/{job_id}/files/{file_id}", headers=valid_headers
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/v1/workers/jobs/{job_id}/status",
+            json={"status": "RUNNING"},
+            headers=valid_headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/v1/workers/jobs/{job_id}/artifacts",
+            files={"file": ("ok.json", b'{"attempt":1}', "application/json")},
+            data={"artifact_type": "reference_report"},
+            headers=valid_headers,
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            f"/api/v1/workers/jobs/{job_id}/status",
+            json={"status": "SUCCESS", "result_json": {"attempt": 1}},
+            headers=valid_headers,
+        ).status_code
+        == 200
+    )

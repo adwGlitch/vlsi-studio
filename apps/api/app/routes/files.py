@@ -179,6 +179,7 @@ async def upload_revision_file(
         ).scalar_one_or_none()
         if locked_project is None:
             raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
+        require_project_role(db, locked_project, user_id, Role.ENGINEER)
         locked_rev = db.execute(
             select(DesignRevision)
             .where(DesignRevision.id == rev_id)
@@ -187,6 +188,12 @@ async def upload_revision_file(
         ).scalar_one_or_none()
         if locked_rev is None:
             raise AppError(404, "REVISION_NOT_FOUND", "Design revision not found")
+        if locked_rev.project_id != locked_project.id:
+            raise AppError(
+                409,
+                "REVISION_PROJECT_MISMATCH",
+                "Design revision does not belong to this project",
+            )
         if locked_rev.status == RevisionStatus.SEALED:
             raise AppError(
                 409,
@@ -210,7 +217,7 @@ async def upload_revision_file(
         sf = SourceFile(
             id=file_id,
             revision_id=rev_id,
-            project_id=project_id,
+            project_id=locked_project.id,
             relative_path=normalized_path,
             file_kind=kind,
             content_type=content_type,
@@ -226,7 +233,7 @@ async def upload_revision_file(
             action="file.upload",
             resource_type="source_file",
             resource_id=sf.id,
-            organization_id=org_id,
+            organization_id=locked_project.organization_id,
             actor_user_id=user_id,
             request=request,
             details={
@@ -265,7 +272,6 @@ async def upload_revision_file(
                 await delete_object_offloop(storage, stored.key, cleanup_fn=_safe_delete_object)
         raise
 
-    db.refresh(sf)
     return SourceFileResponse.model_validate(sf)
 
 

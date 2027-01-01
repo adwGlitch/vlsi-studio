@@ -8,6 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -34,6 +35,7 @@ from app.schemas.contracts import (
 )
 from app.security.rbac import get_project_role, require_org_role, require_project_role
 from app.services.audit import record_audit_log
+from app.services.job_service import is_unique_constraint_violation
 from app.services.storage import get_storage
 from app.services.storage_cleanup import (
     CLEANUP_PENDING_ACTION,
@@ -106,21 +108,34 @@ def create_project(
         visibility=body.visibility,
         created_by=current_user.id,
     )
-    db.add(project)
-    db.flush()
-    db.add(ProjectMember(project_id=project.id, user_id=current_user.id, role=Role.OWNER))
-    record_audit_log(
-        db,
-        action="project.create",
-        resource_type="project",
-        resource_id=project.id,
-        organization_id=project.organization_id,
-        actor_user_id=current_user.id,
-        request=request,
-        details={"name": project.name, "visibility": project.visibility.value},
-    )
-    db.commit()
-    db.refresh(project)
+    try:
+        db.add(project)
+        db.flush()
+        db.add(ProjectMember(project_id=project.id, user_id=current_user.id, role=Role.OWNER))
+        record_audit_log(
+            db,
+            action="project.create",
+            resource_type="project",
+            resource_id=project.id,
+            organization_id=project.organization_id,
+            actor_user_id=current_user.id,
+            request=request,
+            details={"name": project.name, "visibility": project.visibility.value},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if is_unique_constraint_violation(
+            exc,
+            "uq_project_org_slug",
+            "UNIQUE constraint failed: projects.organization_id, projects.slug",
+        ):
+            raise AppError(
+                409,
+                "PROJECT_SLUG_EXISTS",
+                "A project with this slug already exists in the organization",
+            ) from exc
+        raise
     return _enrich_project(db, project, current_user.id)
 
 
@@ -236,6 +251,16 @@ def delete_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Response:
+    actor_user_id = current_user.id
+    # Non-locking pre-check prevents unauthorized callers from acquiring FOR UPDATE
+    # locks on another tenant's project row; re-verified under lock below.
+    existing_project = db.get(Project, project_id)
+    if existing_project is None:
+        raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
+    require_project_role(db, existing_project, actor_user_id, Role.ADMIN)
+
+    db.rollback()
+
     project = db.execute(
         select(Project)
         .where(Project.id == project_id)
@@ -245,7 +270,11 @@ def delete_project(
     if project is None:
         db.rollback()
         raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
-    require_project_role(db, project, current_user.id, Role.ADMIN)
+    try:
+        require_project_role(db, project, actor_user_id, Role.ADMIN)
+    except AppError:
+        db.rollback()
+        raise
 
     # Return explicit 409 instead of PostgreSQL trigger/FK 500 on immutable revisions or job history
     sealed_count = db.execute(
@@ -267,7 +296,6 @@ def delete_project(
         )
 
     org_id = project.organization_id
-    actor_user_id = current_user.id
     # Collect all referenced storage keys while holding Project FOR UPDATE
     source_keys = (
         db.execute(select(SourceFile.storage_key).where(SourceFile.project_id == project.id))

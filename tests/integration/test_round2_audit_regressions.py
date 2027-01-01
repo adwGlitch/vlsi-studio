@@ -246,6 +246,12 @@ def test_worker_status_allowlist_and_manual_recover_re_enqueue(
     ).json()
     token = prov["worker_token"]
     worker_headers = {"X-Worker-Token": token}
+    reg = client.post(
+        "/api/v1/workers/register",
+        json={"name": "sh-1", "hostname": "h1"},
+        headers=worker_headers,
+    )
+    assert reg.status_code == 200
     job_data = client.post(
         "/api/v1/jobs",
         json={"project_id": proj["id"], "revision_id": rev["id"], "job_type": "REFERENCE"},
@@ -256,12 +262,13 @@ def test_worker_status_allowlist_and_manual_recover_re_enqueue(
     claim = client.post("/api/v1/workers/jobs/claim", headers=worker_headers)
     assert claim.status_code == 200
     assert claim.json()["job"]["id"] == job_id
+    fenced_headers = {**worker_headers, "X-Job-Fencing-Token": claim.json()["fencing_token"]}
 
     for bad_status in ("QUEUED", "CANCELLED", "TIMEOUT"):
         res = client.post(
             f"/api/v1/workers/jobs/{job_id}/status",
             json={"status": bad_status},
-            headers=worker_headers,
+            headers=fenced_headers,
         )
         assert res.status_code == 403, (bad_status, res.text)
 

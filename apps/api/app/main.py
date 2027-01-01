@@ -84,6 +84,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    is_production = settings.env == "production"
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
@@ -92,9 +93,9 @@ def create_app() -> FastAPI:
             "auth, multi-tenant projects, immutable design revisions, object storage, "
             "job orchestration, hybrid workers, and real-time updates."
         ),
-        openapi_url=f"{settings.api_prefix}/openapi.json",
-        docs_url=f"{settings.api_prefix}/docs",
-        redoc_url=f"{settings.api_prefix}/redoc",
+        openapi_url=None if is_production else f"{settings.api_prefix}/openapi.json",
+        docs_url=None if is_production else f"{settings.api_prefix}/docs",
+        redoc_url=None if is_production else f"{settings.api_prefix}/redoc",
         lifespan=lifespan,
     )
 
@@ -104,7 +105,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Requested-With", "X-Request-ID", "X-Worker-Token"],
+        allow_headers=["Content-Type", "X-Requested-With"],
         expose_headers=["X-Request-ID", "X-Content-SHA256", "X-Idempotent-Replay"],
     )
     if settings.env != "test":

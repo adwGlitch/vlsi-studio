@@ -67,9 +67,6 @@ def require_csrf_header(
         return
     if request.method in ("GET", "HEAD", "OPTIONS"):
         return
-    # Worker-token endpoints are non-cookie authenticated and bypass browser CSRF checks
-    if request.headers.get("X-Worker-Token"):
-        return
     if x_requested_with != "VLSI-Studio":
         raise AppError(
             403,
