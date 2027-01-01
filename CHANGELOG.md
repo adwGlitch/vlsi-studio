@@ -3,26 +3,28 @@
 All notable changes to **VLSI Studio** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
-## [Unreleased — 0.1.0-m1 Release Candidate] — 2026-12-31
+## [Unreleased — 0.1.0-m1 Release Candidate] — 2027-01-01
 
 ### Status
 
-**All 7 Codex PR #1 findings resolved and verified with 8/8 GitHub Actions workflows passing on `e1a36c2b41c163154735776f0a21c786839ef014`.** PR #1 remains open and unmerged; release tag `v0.1.0-m1` is **NOT yet created**.
+**All 9 Codex PR #1 findings resolved and verified with 8/8 GitHub Actions workflows passing on `5477e49998d4aef45e1c34e148c750880cdaac60`.** PR #1 remains open and unmerged; release tag `v0.1.0-m1` is **NOT yet created**.
 
-### Added (Round 2 Hardening — `3fdd62f` → `e1a36c2`)
+### Fixed (Final M1 Fix — `df9532d` → `5477e49`)
 
-- **Durable project storage cleanup (`apps/api/app/services/storage_cleanup.py`, `storage.py`, `routes/projects.py`):** Added `delete_object_checked` (handling `NoSuchKey`/`NotFound`/`404` and logging failures), atomic `project.storage_cleanup_pending` audit row committed with `db.delete(project)`, post-commit blob deletion with `orgs/{org_id}/projects/{project_id}/` prefix check, and `replay_pending_storage_cleanups` with SQL completed exclusion, malformed-key immunity, monotonic failure intersection, `max_attempts=10`, and exponential backoff.
-- **Automatic scheduled stale-job recovery (`apps/api/app/services/celery_app.py`, `config.py`, `routes/health.py`, `docker-compose.yml`):** Added dedicated least-privilege `celery-beat` Compose service (`VLSI_RECOVERY_INTERVAL_SECONDS=30`, no DB/S3 creds), owner-checked Redis Lua lock (`vlsi:recovery:lock`), 2-transaction split isolating job recovery + post-commit re-enqueue from storage cleanup replay (`vlsi:storage_cleanup:lock`), 24h heartbeat `GET /api/v1/health/recovery`, and Prometheus gauge `vlsi_recovery_last_run_timestamp_seconds`.
-- **Live Infrastructure CI verification:** Added real MinIO project-deletion `head_object` `404` assertion and real `celery-beat` + `cloud-worker` automatic stale-job recovery E2E test (`retry_count=1`, `SUCCESS`, artifact SHA-256).
-- **Regression suites:** Added `test_project_deletion_storage.py` (11), `test_tenant_recovery_isolation.py` (8), `test_auto_recovery.py` (12), `test_round2_audit_regressions.py` (5), 2 new PG 16 `upload` vs `delete_project` tests, empty-queue filtering test, and 5 `authEpoch` Vitest tests.
+- **Serialized concurrent revision-number allocation (`apps/api/app/routes/revisions.py`):** Added non-locking `Project` + `require_project_role(..., Role.ENGINEER)` pre-check before `db.rollback()` (blocking unauthorized cross-tenant `FOR UPDATE` contention), then acquired `Project FOR UPDATE` (`populate_existing=True`) before RBAC re-check, `parent_revision_id` validation, `MAX(revision_number)+1` allocation, optional `auto_seal`, `audit_log`, and `commit()`. Added strict fail-closed `_is_revision_number_conflict` matching `pgcode == "23505"` + `constraint_name == "uq_revision_project_number"` (or exact SQLite unique message) with bounded retry (max 3) returning `409 REVISION_NUMBER_CONFLICT` on exhaustion.
+- **Added `tests/integration/test_revision_allocation_concurrency.py` (22 tests):** 14 SQLite/unit + 8 live PostgreSQL 16 tests covering barrier concurrency, `pg_locks` serialization, `auto_seal=True`, non-blocking separate projects, rollback sequence safety, real psycopg3 `23505` classification, conflict retry/exhaustion, RBAC/cross-project parent rejection, and `create_revision` vs `delete_project` lock races.
 
-### Security & Fixed (Round 2 Hardening)
+### Fixed (Round 3 Hardening — `f370678` → `df9532d`)
 
-- Scoped `POST /api/v1/workers/recover` (optional `?organization_id=`) strictly to caller's `OWNER`/`ADMIN` orgs with `include_global_workers=False`, fail-closed empty list handling, per-org `worker.recover` audit logs, post-commit re-enqueue of unpinned/`CLOUD` jobs, and post-read ownership recheck + status allowlist `{RUNNING, SUCCESS, FAILED}` on worker endpoints.
-- Reset `claimed_at`/`started_at` on `QUEUED` requeue; cleaned up artifact blobs on `flush()`/`commit()` failures; stripped control characters from artifact filenames.
-- Added `authEpoch` generation tracking & guarded `.finally()` in `VlsiApiClient` preventing `logout()`-during-refresh resurrection.
-- Fixed `/auth/refresh` to return `JSONResponse` directly with `Max-Age=0` `Set-Cookie` deletion headers on invalid/expired/revoked/inactive `401`s, added atomic conditional `UPDATE ... WHERE revoked_at IS NULL`, and revoked descendant chain + audited `auth.refresh_replay_detected` on replay.
-- Fixed `infrastructure.yml` MinIO `head_object` `python -c` newline before `try:` (AST-verified all embedded Python blocks).
+- **Explicit `CLOUD`-pinned job dispatch (`apps/api/app/routes/jobs.py`, `job_service.py`, `celery_app.py`, `workers.py`):** Added canonical `is_cloud_dispatch_target()` matching `_target_worker_type_clause(WorkerType.CLOUD)` so explicit `CLOUD`-pinned jobs dispatch to Celery/eager execution while `SELF_HOSTED` stays isolated from Celery.
+- **Worker lease renewal & stranded-`QUEUED` recovery (`apps/api/app/routes/workers.py`, `celery_app.py`):** Extended `lease_expires_at` on `worker_heartbeat` and `worker_post_event` for active owned `CLAIMED`/`RUNNING` jobs (without bypassing `timeout_seconds`), and added SQL-filtered bounded re-enqueue (max 50, Redis NX cooldown) for aged stranded `QUEUED` `CLOUD`/unpinned jobs in `recover_stale_task`.
+- **Regression & live CI coverage:** Added `test_job_dispatch_routing.py` (21), PG 16 `CLOUD` vs `SELF_HOSTED` `SKIP LOCKED` race, PG 16 duplicate-upload & psycopg3 `23505` tests, `seal_revision` vs `delete_project` PG 16 races, lease-renewal & lock-loss tests, and live Infrastructure CI checks for `CLOUD` execution, `SELF_HOSTED` non-consumption, stale `CLOUD` auto-recovery, and `celery-beat` restart ticking.
+
+### Added & Fixed (Round 2 Hardening — `3fdd62f` → `e1a36c2`)
+
+- **Durable project storage cleanup (`storage_cleanup.py`, `storage.py`, `routes/projects.py`):** Atomic `project.storage_cleanup_pending` outbox committed with `db.delete(project)`, post-commit `delete_object_checked` with prefix guard, and starvation-safe replay with `max_attempts=10` and backoff.
+- **Automatic stale-job recovery (`celery_app.py`, `config.py`, `routes/health.py`, `docker-compose.yml`):** Least-privilege `celery-beat` service (`30s` default interval), owner-checked Redis Lua lock, 2-tx split isolating storage cleanup (`vlsi:storage_cleanup:lock`), 24h heartbeat `GET /api/v1/health/recovery`, and Prometheus gauge `vlsi_recovery_last_run_timestamp_seconds`.
+- **Tenant-scoped recovery & auth hardening:** Scoped `POST /api/v1/workers/recover` to caller's `OWNER`/`ADMIN` orgs (`include_global_workers=False`), added worker status allowlist, `authEpoch` isolation in `VlsiApiClient`, `JSONResponse` `Max-Age=0` cookies on `/auth/refresh` `401`s, and atomic conditional refresh consumption with descendant replay revocation.
 
 ### Earlier M1 Foundation (`517a2c6` → `3fdd62f`)
 
