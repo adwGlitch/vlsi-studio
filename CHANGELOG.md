@@ -7,24 +7,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ### Status
 
-**All 9 Codex PR #1 findings resolved and verified with 8/8 GitHub Actions workflows passing on `5477e49998d4aef45e1c34e148c750880cdaac60`.** PR #1 remains open and unmerged; release tag `v0.1.0-m1` is **NOT yet created**.
+**All 10 Codex PR #1 findings resolved and verified with 8/8 GitHub Actions workflows passing on `5ba4a20b7245bf2bb94af5013a0e932869992f49`.** PR #1 remains open and unmerged; release tag `v0.1.0-m1` is **NOT yet created**.
+
+### Fixed (M1 Final Hotfix — `f9710e7` → `5ba4a20`)
+
+- **Off-loop non-blocking S3/local uploads (`apps/api/app/services/storage.py`, `routes/files.py`, `services/job_service.py`, `routes/workers.py`):**
+  - Added `_storage_init_lock`, hard-capped `ThreadPoolExecutor(max_workers=10, thread_name_prefix="vlsi-storage")` with `contextvars.copy_context()` propagation, explicit `max_pool_connections=20`, `run_storage_call`, `delete_object_offloop` (`anyio.CancelScope(shield=True)` + `asyncio.shield(asyncio.wrap_future(...))`), and `threading.Lock`-coordinated `put_bytes_offloop` preventing DELETE-before-PUT races and double-deletes even under raw `asyncio.Task.cancel()`.
+  - Updated `upload_revision_file` and `worker_upload_artifact` to offload cold-start `get_storage()`, `put_bytes`, and cleanup deletes, clear `chunks` immediately after `b"".join(chunks)`, and guard DB critical sections with `committed` / `except BaseException:` shielded cleanup. Moved `worker_upload_artifact` S3 PUT outside `EdaJob FOR UPDATE` via optional keyword-only `artifact_id` & `stored` parameters on `store_job_artifact`.
+  - Added `tests/integration/test_nonblocking_storage_uploads.py` (20 deterministic tests covering S3/local off-loop execution, HTTP/WS responsiveness during blocked S3 PUT, parallel `Barrier(3)` threads, upload/seal & duplicate-path & job-cancel races, DB commit failure cleanup, pre-cancel, raw `Task.cancel()` hard-cap enforcement, mid-PUT deferred delete, cancelled `CancelScope` shielding, queued delete shielding, and pre-PUT authz/validation).
 
 ### Fixed (Final M1 Fix — `df9532d` → `5477e49`)
 
-- **Serialized concurrent revision-number allocation (`apps/api/app/routes/revisions.py`):** Added non-locking `Project` + `require_project_role(..., Role.ENGINEER)` pre-check before `db.rollback()` (blocking unauthorized cross-tenant `FOR UPDATE` contention), then acquired `Project FOR UPDATE` (`populate_existing=True`) before RBAC re-check, `parent_revision_id` validation, `MAX(revision_number)+1` allocation, optional `auto_seal`, `audit_log`, and `commit()`. Added strict fail-closed `_is_revision_number_conflict` matching `pgcode == "23505"` + `constraint_name == "uq_revision_project_number"` (or exact SQLite unique message) with bounded retry (max 3) returning `409 REVISION_NUMBER_CONFLICT` on exhaustion.
-- **Added `tests/integration/test_revision_allocation_concurrency.py` (22 tests):** 14 SQLite/unit + 8 live PostgreSQL 16 tests covering barrier concurrency, `pg_locks` serialization, `auto_seal=True`, non-blocking separate projects, rollback sequence safety, real psycopg3 `23505` classification, conflict retry/exhaustion, RBAC/cross-project parent rejection, and `create_revision` vs `delete_project` lock races.
+- **Serialized concurrent revision-number allocation (`apps/api/app/routes/revisions.py`):** Non-locking `Project` + RBAC pre-check before `db.rollback()`, then `Project FOR UPDATE` (`populate_existing=True`) before RBAC re-check, `parent_revision_id` validation, `MAX(revision_number)+1`, optional `auto_seal`, `audit_log`, and `commit()`; strict fail-closed `uq_revision_project_number` `23505` retry (max 3) → `409 REVISION_NUMBER_CONFLICT`. Added `test_revision_allocation_concurrency.py` (22 tests: 14 SQLite/unit + 8 live PG 16).
 
 ### Fixed (Round 3 Hardening — `f370678` → `df9532d`)
 
-- **Explicit `CLOUD`-pinned job dispatch (`apps/api/app/routes/jobs.py`, `job_service.py`, `celery_app.py`, `workers.py`):** Added canonical `is_cloud_dispatch_target()` matching `_target_worker_type_clause(WorkerType.CLOUD)` so explicit `CLOUD`-pinned jobs dispatch to Celery/eager execution while `SELF_HOSTED` stays isolated from Celery.
-- **Worker lease renewal & stranded-`QUEUED` recovery (`apps/api/app/routes/workers.py`, `celery_app.py`):** Extended `lease_expires_at` on `worker_heartbeat` and `worker_post_event` for active owned `CLAIMED`/`RUNNING` jobs (without bypassing `timeout_seconds`), and added SQL-filtered bounded re-enqueue (max 50, Redis NX cooldown) for aged stranded `QUEUED` `CLOUD`/unpinned jobs in `recover_stale_task`.
-- **Regression & live CI coverage:** Added `test_job_dispatch_routing.py` (21), PG 16 `CLOUD` vs `SELF_HOSTED` `SKIP LOCKED` race, PG 16 duplicate-upload & psycopg3 `23505` tests, `seal_revision` vs `delete_project` PG 16 races, lease-renewal & lock-loss tests, and live Infrastructure CI checks for `CLOUD` execution, `SELF_HOSTED` non-consumption, stale `CLOUD` auto-recovery, and `celery-beat` restart ticking.
+- Explicit `CLOUD`-pinned job dispatch via shared `is_cloud_dispatch_target()`, worker lease renewal on `worker_heartbeat`/`worker_post_event`, bounded stranded-`QUEUED` re-enqueue in `recover_stale_task`, `test_job_dispatch_routing.py` (21), PG 16 `CLOUD` vs `SELF_HOSTED` `SKIP LOCKED` race, and live Infrastructure CI `CLOUD`/`SELF_HOSTED`/beat-restart checks.
 
 ### Added & Fixed (Round 2 Hardening — `3fdd62f` → `e1a36c2`)
 
-- **Durable project storage cleanup (`storage_cleanup.py`, `storage.py`, `routes/projects.py`):** Atomic `project.storage_cleanup_pending` outbox committed with `db.delete(project)`, post-commit `delete_object_checked` with prefix guard, and starvation-safe replay with `max_attempts=10` and backoff.
-- **Automatic stale-job recovery (`celery_app.py`, `config.py`, `routes/health.py`, `docker-compose.yml`):** Least-privilege `celery-beat` service (`30s` default interval), owner-checked Redis Lua lock, 2-tx split isolating storage cleanup (`vlsi:storage_cleanup:lock`), 24h heartbeat `GET /api/v1/health/recovery`, and Prometheus gauge `vlsi_recovery_last_run_timestamp_seconds`.
-- **Tenant-scoped recovery & auth hardening:** Scoped `POST /api/v1/workers/recover` to caller's `OWNER`/`ADMIN` orgs (`include_global_workers=False`), added worker status allowlist, `authEpoch` isolation in `VlsiApiClient`, `JSONResponse` `Max-Age=0` cookies on `/auth/refresh` `401`s, and atomic conditional refresh consumption with descendant replay revocation.
+- Durable project storage cleanup (`project.storage_cleanup_pending` + replay), least-privilege `celery-beat` auto-recovery service, `/health/recovery`, tenant-scoped `POST /api/v1/workers/recover`, `authEpoch` isolation, and `/auth/refresh` `Max-Age=0` cookies + atomic conditional replay revocation.
 
 ### Earlier M1 Foundation (`517a2c6` → `3fdd62f`)
 
