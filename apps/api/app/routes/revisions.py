@@ -8,6 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db, utcnow
@@ -19,6 +20,23 @@ from app.security.rbac import require_project_role
 from app.services.audit import record_audit_log
 
 router = APIRouter(tags=["revisions"])
+
+_MAX_REVISION_ALLOC_ATTEMPTS = 3
+
+
+def _is_revision_number_conflict(exc: IntegrityError) -> bool:
+    """Return True only for violations of uq_revision_project_number."""
+    orig = exc.orig
+    pgcode = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if pgcode is not None:
+        return pgcode == "23505" and constraint == "uq_revision_project_number"
+    text = str(orig)
+    return (
+        "UNIQUE constraint failed: design_revisions.project_id, design_revisions.revision_number"
+        in text
+    )
 
 
 def _enrich_revision(db: Session, rev: DesignRevision) -> RevisionResponse:
@@ -77,55 +95,100 @@ def create_revision(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> RevisionResponse:
-    project = db.get(Project, project_id)
-    if project is None:
+    actor_user_id = current_user.id
+    # Non-locking pre-check so unauthorized callers cannot acquire FOR UPDATE
+    # locks on another tenant's project row; re-verified under lock below.
+    existing_project = db.get(Project, project_id)
+    if existing_project is None:
         raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
-    require_project_role(db, project, current_user.id, Role.ENGINEER)
+    require_project_role(db, existing_project, actor_user_id, Role.ENGINEER)
 
-    if body.parent_revision_id is not None:
-        parent = db.get(DesignRevision, body.parent_revision_id)
-        if parent is None or parent.project_id != project.id:
-            raise AppError(
-                400, "INVALID_PARENT_REVISION", "Parent revision does not belong to project"
+    # End the read transaction opened by get_current_user before acquiring the
+    # project lock so we start from a fresh snapshot (consistent with
+    # upload_revision_file and seal_revision).
+    db.rollback()
+
+    last_conflict: IntegrityError | None = None
+    for _attempt in range(_MAX_REVISION_ALLOC_ATTEMPTS):
+        try:
+            # Lock the parent project FOR UPDATE to serialize revision_number
+            # allocation per project while preserving parent->child lock order
+            # with upload_revision_file, seal_revision, and delete_project.
+            project = db.execute(
+                select(Project)
+                .where(Project.id == project_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if project is None:
+                raise AppError(404, "PROJECT_NOT_FOUND", "Project not found")
+            require_project_role(db, project, actor_user_id, Role.ENGINEER)
+
+            if body.parent_revision_id is not None:
+                parent = db.execute(
+                    select(DesignRevision)
+                    .where(DesignRevision.id == body.parent_revision_id)
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if parent is None or parent.project_id != project.id:
+                    raise AppError(
+                        400,
+                        "INVALID_PARENT_REVISION",
+                        "Parent revision does not belong to project",
+                    )
+
+            max_num = db.execute(
+                select(func.max(DesignRevision.revision_number)).where(
+                    DesignRevision.project_id == project.id
+                )
+            ).scalar_one_or_none()
+            rev = DesignRevision(
+                project_id=project.id,
+                revision_number=(max_num or 0) + 1,
+                label=body.label.strip(),
+                description=body.description,
+                parent_revision_id=body.parent_revision_id,
+                status=RevisionStatus.OPEN,
+                created_by=actor_user_id,
             )
+            db.add(rev)
+            db.flush()
 
-    max_num = db.execute(
-        select(func.max(DesignRevision.revision_number)).where(
-            DesignRevision.project_id == project.id
-        )
-    ).scalar_one_or_none()
-    rev = DesignRevision(
-        project_id=project.id,
-        revision_number=(max_num or 0) + 1,
-        label=body.label.strip(),
-        description=body.description,
-        parent_revision_id=body.parent_revision_id,
-        status=RevisionStatus.OPEN,
-        created_by=current_user.id,
-    )
-    db.add(rev)
-    db.flush()
+            if body.auto_seal:
+                manifest, manifest_hash = _compute_manifest(db, rev)
+                rev.manifest_json = manifest
+                rev.manifest_hash = manifest_hash
+                rev.status = RevisionStatus.SEALED
+                rev.sealed_at = utcnow()
 
-    if body.auto_seal:
-        manifest, manifest_hash = _compute_manifest(db, rev)
-        rev.manifest_json = manifest
-        rev.manifest_hash = manifest_hash
-        rev.status = RevisionStatus.SEALED
-        rev.sealed_at = utcnow()
+            record_audit_log(
+                db,
+                action="revision.create",
+                resource_type="design_revision",
+                resource_id=rev.id,
+                organization_id=project.organization_id,
+                actor_user_id=actor_user_id,
+                request=request,
+                details={"revision_number": rev.revision_number, "auto_seal": body.auto_seal},
+            )
+            db.commit()
+        except AppError:
+            db.rollback()
+            raise
+        except IntegrityError as exc:
+            db.rollback()
+            if not _is_revision_number_conflict(exc):
+                raise
+            last_conflict = exc
+        else:
+            db.refresh(rev)
+            return _enrich_revision(db, rev)
 
-    record_audit_log(
-        db,
-        action="revision.create",
-        resource_type="design_revision",
-        resource_id=rev.id,
-        organization_id=project.organization_id,
-        actor_user_id=current_user.id,
-        request=request,
-        details={"revision_number": rev.revision_number, "auto_seal": body.auto_seal},
-    )
-    db.commit()
-    db.refresh(rev)
-    return _enrich_revision(db, rev)
+    raise AppError(
+        409,
+        "REVISION_NUMBER_CONFLICT",
+        "Concurrent revision creation conflicted; please retry",
+    ) from last_conflict
 
 
 @router.get("/projects/{project_id}/revisions", response_model=PaginatedResponse[RevisionResponse])
