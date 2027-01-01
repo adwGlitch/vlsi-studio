@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vlsi-studio-api"
+version = "0.1.0"
+description = "VLSI Studio FastAPI control-plane backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.32,<1",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    "email-validator>=2.2,<3",
+    "sqlalchemy>=2.0.35,<2.1",
+    "alembic>=1.13.3,<2",
+    "psycopg[binary]>=3.2,<4",
+    "celery[redis]>=5.4,<6",
+    "redis>=6.4.0,<9",
+    "boto3>=1.35,<2",
+    "argon2-cffi>=23.1,<24",
+    "PyJWT>=2.9,<3",
+    "python-multipart>=0.0.12,<1",
+    "websockets>=13,<18",
+    "structlog>=24.4,<26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.27,<1",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.24,<2",
+    "ruff>=0.8,<1",
+    "pyright>=1.1.389,<2",
+]

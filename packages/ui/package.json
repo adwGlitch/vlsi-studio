@@ -1,0 +1,28 @@
+{
+  "name": "@vlsi-studio/ui",
+  "version": "0.1.0-m1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.tsx",
+  "types": "./src/index.tsx",
+  "exports": {
+    ".": "./src/index.tsx"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo \"ui lint via root/web\"",
+    "test": "echo \"ui tested via web vitest\"",
+    "clean": "node -e \"console.log('clean')\""
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "lucide-react": ">=0.460.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.0.10",
+    "lucide-react": "0.475.0",
+    "react": "19.0.0",
+    "typescript": "5.8.2"
+  }
+}

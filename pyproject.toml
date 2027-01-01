@@ -1,0 +1,112 @@
+[project]
+name = "vlsi-studio-workspace"
+version = "0.1.0"
+description = "VLSI Studio Python monorepo workspace configuration (API, workers, core, engines)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = [
+    "apps/api",
+    "workers/common",
+    "workers/cloud-worker",
+    "workers/reference-worker",
+    "workers/self-hosted-agent",
+    "core/vlsi-ir",
+    "engines/common",
+    "tests",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "B",
+    "C4",
+    "UP",
+    "S",
+    "SIM",
+    "ASYNC",
+    "RUF",
+]
+ignore = [
+    "B008",   # FastAPI Depends() in function defaults
+    "S101",   # assert allowed in tests (per-file ignore also set)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**/*.py" = ["S101", "S105", "S106", "S107", "S108"]
+"tests/**/*.py" = ["S101", "S105", "S106", "S107", "S108"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = [
+    "apps/api/app",
+    "workers/common/vlsi_worker_common",
+    "workers/reference-worker/reference_worker",
+    "workers/cloud-worker/cloud_worker",
+    "workers/self-hosted-agent/agent",
+    "engines/common/vlsi_engines",
+    "core/vlsi-ir/vlsi_ir",
+]
+extraPaths = [
+    "apps/api",
+    "workers/common",
+    "workers/reference-worker",
+    "workers/cloud-worker",
+    "workers/self-hosted-agent",
+    "engines/common",
+    "core/vlsi-ir",
+]
+exclude = [
+    "**/__pycache__",
+    "**/.venv",
+    "**/node_modules",
+    "apps/api/alembic/versions",
+]
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownArgumentType = false
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = [
+    "apps/api/tests",
+    "workers/self-hosted-agent/tests",
+    "workers/reference-worker/tests",
+    "tests/integration",
+    "tests/security",
+]
+pythonpath = [
+    ".",
+    "apps/api",
+    "workers/common",
+    "workers/cloud-worker",
+    "workers/reference-worker",
+    "workers/self-hosted-agent",
+    "engines/common",
+    "core/vlsi-ir",
+]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: cross-component integration tests",
+    "security: security and negative authorization/validation tests",
+    "performance: baseline performance checks",
+    "docker: tests requiring a live Docker daemon",
+    "postgres: tests requiring a live PostgreSQL instance",
+]

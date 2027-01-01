@@ -10,14 +10,14 @@ VLSI Studio is a full-stack, hybrid cloud + self-hosted web-based Digital ASIC E
 
 ## Vision & Roadmap
 
-| Milestone | Scope | Status |
-| --- | --- | --- |
-| **M1** | Foundation & infrastructure, auth/RBAC, immutable revisions, storage, job orchestration, reference worker, self-hosted agent, WebSockets, IDE shell | **In progress (`v0.1.0-m1`)** |
-| **M2** | RTL Design Studio (Monaco + Verilator lint), Icarus Verilog simulation, Yosys synthesis + JSON netlist, VLSI-IR import, waveform viewer | Planned |
-| **M3** | Verification workbench (SymbiYosys formal checks), logic optimization passes | Planned |
-| **M4** | Physical Design flow (OpenROAD, OpenLane 2 / LibreLane, SKY130 PDK) & Analysis Center | Planned |
-| **M5** | Layout Studio (KLayout, Magic VLSI, GDSII/OASIS WebGL inspection) | Planned |
-| **M6** | Silicon AI (artifact-grounded engineering assistance & optimization sweeps) | Planned |
+| Milestone | Scope                                                                                                                                               | Status                        |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| **M1**    | Foundation & infrastructure, auth/RBAC, immutable revisions, storage, job orchestration, reference worker, self-hosted agent, WebSockets, IDE shell | **In progress (`v0.1.0-m1`)** |
+| **M2**    | RTL Design Studio (Monaco + Verilator lint), Icarus Verilog simulation, Yosys synthesis + JSON netlist, VLSI-IR import, waveform viewer             | Planned                       |
+| **M3**    | Verification workbench (SymbiYosys formal checks), logic optimization passes                                                                        | Planned                       |
+| **M4**    | Physical Design flow (OpenROAD, OpenLane 2 / LibreLane, SKY130 PDK) & Analysis Center                                                               | Planned                       |
+| **M5**    | Layout Studio (KLayout, Magic VLSI, GDSII/OASIS WebGL inspection)                                                                                   | Planned                       |
+| **M6**    | Silicon AI (artifact-grounded engineering assistance & optimization sweeps)                                                                         | Planned                       |
 
 ---
 
