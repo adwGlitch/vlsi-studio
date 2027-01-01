@@ -1,6 +1,6 @@
 # VLSI Studio — M1 Security Report (Complete M1 Review Closure)
 
-**Target Release:** `v0.1.0-m1` (Release Candidate)  
+**Release:** `v0.1.0-m1` (`main` merge commit `49a430c353e31d836c17402f99234600ef684117`; annotated tag `v0.1.0-m1` published)  
 **Verified Code & Test Commit:** `ea1b282a53464a188d411818adc32c449f00dc40`  
 **Assessment Date:** 2027-01-01
 

@@ -1,6 +1,6 @@
 # VLSI Studio — M1 Test Report (Complete M1 Review Closure)
 
-**Target Release:** `v0.1.0-m1` (Release Candidate — tag NOT created; PR #1 open & unmerged)  
+**Release:** `v0.1.0-m1` (PR #1 `MERGED` at `49a430c353e31d836c17402f99234600ef684117`; annotated tag `v0.1.0-m1` published)  
 **Verified Code & Test Commit:** `ea1b282a53464a188d411818adc32c449f00dc40`  
 **Test Date:** 2027-01-01
 
